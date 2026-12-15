@@ -1412,12 +1412,19 @@ std::string screen_transport_cap(const Json::Value& config, const std::string& i
     if (!screen) return transport_default(id, "NONE");
     return transport_cap(*screen);
 }
+namespace {
+bool allocates_pci_boot_fb(const Json::Value& item) {
+    // Matches crosvm#23: Gunyah crosvm allocates the 64 MiB PCI BAR4 linear boot
+    // framebuffer outside --mem only when a virtio-gpu device is attached and
+    // simplefb is not enabled (never for headless VMs, simplefb, or QEMU).
+    return java_enum(item, "backend", "CROSVM", {"CROSVM", "QEMU"}) == "CROSVM" &&
+        has_gpu_device(item) && !screen_enabled(item, simplefb);
+}
+}
 int64_t boot_guest_prealloc_mb(const Json::Value& item) {
-    // Budget 64 MiB (32 x 2 MiB hugepages) of dynamic headroom for Gunyah-shared
-    // boot regions allocated outside --mem (e.g. PCI BAR4 linear boot framebuffer),
-    // regardless of guest OS, so Pool Size = 0 GiB dynamic CMA mode works cleanly.
     constexpr int64_t boot_shared_headroom_mb = 64;
-    int64_t mb = boot_media_guest_mb(item) + boot_shared_headroom_mb;
+    int64_t mb = boot_media_guest_mb(item);
+    if (allocates_pci_boot_fb(item)) mb += boot_shared_headroom_mb;
     const auto pool = boot_guest_pool_mb(item);
     if (pool <= 0) return mb;
     return mb + std::max<int64_t>(std::min<int64_t>(integer(item, "gpu_guest_prealloc_mb", pool), pool), 0);
