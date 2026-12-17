@@ -1382,7 +1382,10 @@ struct Builder {
             if (provider == "TURNIP") {
                 if (host.turnip_exists) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", turnip);
             } else if (provider == "SYSTEM") {
-                if (host.system_vulkan_hal) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", *host.system_vulkan_hal);
+                // Android's linker namespace blocks direct dlopen of /vendor/lib64/hw/vulkan.*.so
+                // from the system namespace; libvulkan.so bridges into the vendor HAL via sphal,
+                // matching vulkan_blit_probe.cpp. Keep host.system_vulkan_hal as the presence gate.
+                if (host.system_vulkan_hal) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", "libvulkan.so");
             } else env.emplace_back("GPU_DISPLAY_COPY_MODE", "cpu");
         }
         // applyGpuRtPrioEnv
