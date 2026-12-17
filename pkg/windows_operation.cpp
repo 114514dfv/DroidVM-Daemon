@@ -61,11 +61,20 @@ struct ProcessOutcome {
     Json::Value last_result;
     std::string worker_error;
     std::string worker_error_code;
+    std::string worker_failed_phase;
 };
 
 std::string progress_unit_for(const std::string& phase) {
-    if (phase == "apply_windows") return "bytes";
-    if (phase == "fetch" || phase == "download") return "bytes";
+    if (phase == "apply_windows" || phase == "fetch" || phase == "download" ||
+        phase == "transfer" || phase == "resume_transfer" ||
+        phase == "verify_package" || phase == "plan_download") {
+        return "bytes";
+    }
+    if (phase == "verified_files" || phase == "read_manifest" ||
+        phase == "verify_resources" || phase == "index_cabinets" ||
+        phase == "verify_ntfs_projection") {
+        return "files";
+    }
     if (phase == "convert_disk") return "percent";
     return "items";
 }
@@ -245,6 +254,7 @@ void process_stdout_line(const std::string& line, bool stream_progress, TaskCont
     if (phase == "error") {
         if (obj["error"].isString()) outcome.worker_error = obj["error"].asString();
         if (obj["error_code"].isString()) outcome.worker_error_code = obj["error_code"].asString();
+        if (obj["failed_phase"].isString()) outcome.worker_failed_phase = obj["failed_phase"].asString();
         return;
     }
     if (stream_progress) {
@@ -378,12 +388,21 @@ ProcessOutcome run_wintool(
 }
 
 std::string trim_error(const ProcessOutcome& outcome, const std::string& fallback) {
-    if (!outcome.worker_error.empty()) return outcome.worker_error.substr(0, 512);
+    if (!outcome.worker_error.empty()) {
+        std::string msg = outcome.worker_error;
+        if (!outcome.worker_failed_phase.empty()) {
+            msg = "[" + outcome.worker_failed_phase + "] " + msg;
+        }
+        return msg.substr(0, 512);
+    }
     auto err = outcome.stderr_text;
     while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
     const auto pos = err.rfind('\n');
     if (pos != std::string::npos) err = err.substr(pos + 1);
     if (!err.empty()) return err.substr(0, 512);
+    if (outcome.exit_code > 0) {
+        return fallback + " (exit=" + std::to_string(outcome.exit_code) + ")";
+    }
     return fallback;
 }
 
@@ -1539,9 +1558,8 @@ TaskCompletion WindowsOperationService::execute(
             return TaskCompletion::success(std::move(result));
         }
 
-        const bool needs_convert = (output_kind == "vhd" || output_kind == "vhdx");
+        const bool needs_convert = (output_kind == "raw" || output_kind == "vhd" || output_kind == "vhdx");
         const std::string build_target = needs_convert ? (output_path + ".tmp.qcow2") : output_path;
-        const std::string wintool_fmt = (output_kind == "raw") ? "raw" : "qcow2";
         if (needs_convert) unlink(build_target.c_str());
 
         std::vector<std::string> args{
@@ -1551,7 +1569,6 @@ TaskCompletion WindowsOperationService::execute(
             "--language", request["language"].asString(),
             "--edition", request["edition"].asString(),
             "--output", build_target,
-            "--format", wintool_fmt,
             "--allow-http",
         };
         if (request["catalogBuild"].isString() && !request["catalogBuild"].asString().empty()) {
