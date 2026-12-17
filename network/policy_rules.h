@@ -8,7 +8,7 @@ namespace droidvm::network {
 // Use the shared Linux UAPI adapter for exact, bounded rule snapshots/mutations.
 struct PolicyRule {
     // plain means no traffic selector apart from a possible mark with mask 0.
-    bool ipv6 = false, lookup = false, plain = false, detached = false;
+    bool ipv6 = false, lookup = false, plain = false, detached = false, has_output = false;
     uint32_t priority = 0, table = 0;
     uint8_t protocol = 0;
     std::string input;

@@ -149,7 +149,7 @@ void adapter_failures() {
     check(OwnedLinks::vlan_device("dtbridge", 0) == "dtbridge", "untagged VLAN stays on main bridge");
 }
 void host_address_filtering() {
-    const auto links = wire::parse(R"([{"ifname":"wlanbridge","kind":"bridge"},{"ifname":"eth0","kind":"ether"}])");
+    const auto links = wire::parse(R"([{"ifname":"wlanbridge","kind":"bridge"},{"ifname":"ap_br_wlan0","kind":"bridge"},{"ifname":"eth0","kind":"ether"}])");
     auto rows = wire::parse(R"([
         {"local":"192.0.2.1","ifname":"wlan0","family":4,"scope":"global","prefixlen":24},
         {"local":"192.0.2.2","ifname":"wlan0","family":4,"scope":"global","prefixlen":24,"metric":4243672773},
@@ -157,6 +157,7 @@ void host_address_filtering() {
         {"local":"192.0.2.4","ifname":"rmnet_data0","family":4,"scope":"global","prefixlen":32},
         {"local":"192.0.2.5","ifname":"eth0","family":4,"scope":"global","prefixlen":24,"noprefixroute":true},
         {"local":"192.0.2.6","ifname":"wlanbridge","family":4,"scope":"global","prefixlen":24},
+        {"local":"192.0.2.11","ifname":"ap_br_wlan0","family":4,"scope":"global","prefixlen":24},
         {"local":"192.0.2.7","ifname":"ccmni0","family":4,"scope":"global","prefixlen":24},
         {"local":"fe80::1","ifname":"wlan0","family":6,"scope":"link","prefixlen":64},
         {"local":"2001:db8::1","ifname":"wlan0","family":6,"scope":"global","prefixlen":64,"temporary":true},
@@ -167,9 +168,9 @@ void host_address_filtering() {
         {"local":"192.0.2.10","ifname":"wlan0","family":99,"scope":"global","prefixlen":24}
     ])");
     const auto filtered = host_addresses(links, rows);
-    check(filtered.size() == 6, "host address exclusions retain exact expected set");
+    check(filtered.size() == 7, "host address exclusions retain exact expected set including bridged SoftAP");
     Json::ArrayIndex at = 0;
-    for (const auto* address : {"192.0.2.1", "192.0.2.4", "192.0.2.5", "2001:db8::2", "192.0.2.8", "192.0.2.9"}) {
+    for (const auto* address : {"192.0.2.1", "192.0.2.4", "192.0.2.5", "192.0.2.11", "2001:db8::2", "192.0.2.8", "192.0.2.9"}) {
         check(filtered[at]["addr"] == address && filtered[at].size() == 3, "legacy host address order and fields preserved"); ++at;
     }
     error(ErrorCode::io_error, [&] { host_addresses(Json::Value(), rows); });
@@ -615,15 +616,22 @@ void routing_table_policy() {
     row.table = 1004; row.mark.reset(); row.mask.reset(); input.push_back(row); // oif-only rule
     row.table = 1005; row.mask = 0xffff; row.input = "wlan0"; input.push_back(row);
     row.table = 1006; row.input = "lo"; row.lookup = false; input.push_back(row);
-    check(local_app_tables(input) == std::vector<uint32_t>({1001, 1002}), "VPN before default, marked and oif-only rules excluded");
+    row.table = 97; row.input.clear(); row.lookup = true; row.mark = 0; row.mask = 0x10000; input.push_back(row);
+    row.table = 1007; row.input.clear(); row.mark = 0; row.mask = 0; input.push_back(row); // zero-mask cookie rule
+    row.table = 1008; row.input = "lo"; row.mark = 0; row.mask = 0xffff; row.has_output = true; input.push_back(row); // oif-bound rule
+    check(local_app_tables(input) == std::vector<uint32_t>({97, 1001, 1002}), "local_network before VPN/default, marked, zero-mask and oif-only rules excluded");
     for (bool ipv6 : {false, true}) {
         const auto native = policy_rules(ipv6);
         Netbox netbox(executable);
         std::vector<uint32_t> expected; std::set<uint32_t> seen;
-        for (const auto& item : netbox.rules(ipv6)) if (item["lookup"] == true && item["iif"] == "lo" &&
-            !item["fwmask"].isNull() && (item["fwmark"].isNull() || item["fwmark"].asUInt() == 0)) {
-            const auto table = item["table"].asUInt(); if (table && seen.insert(table).second) expected.push_back(table);
-        }
+        const auto snapshot = netbox.rules(ipv6);
+        for (const bool global_unmarked : {true, false})
+            for (const auto& item : snapshot) if (item["lookup"] == true &&
+                (global_unmarked ? item["iif"].isNull() : item["iif"] == "lo") &&
+                !item["fwmask"].isNull() && item["fwmask"].asUInt() != 0 &&
+                (item["fwmark"].isNull() || item["fwmark"].asUInt() == 0)) {
+                const auto table = item["table"].asUInt(); if (table && seen.insert(table).second) expected.push_back(table);
+            }
         check(local_app_tables(native) == expected, "live default-app tables match independent netbox snapshot");
     }
 }

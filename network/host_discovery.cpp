@@ -48,6 +48,7 @@ bool tether(const std::string& name) {
     for (const auto* prefix : {"ap", "swlan", "softap", "rndis", "usb", "bt-pan"}) if (name.starts_with(prefix)) return true;
     return false;
 }
+bool softap_bridge(const std::string& name) { return name.starts_with("ap_br_"); }
 bool candidate(const HostInterface& iface) { return iface.name != "lo" && !iface.bridge && !iface.tun; }
 }
 const std::vector<std::string>& host_interface_prefixes() {
@@ -61,7 +62,8 @@ Json::Value host_addresses(const Json::Value& links, const Json::Value& addresse
     Json::Value result(Json::arrayValue);
     for (const auto& row : addresses) {
         const auto address = config::string(row, "local"), name = config::string(row, "ifname");
-        if (address.empty() || name.empty() || config::string(row, "scope") != "global" || bridges.contains(name)) continue;
+        if (address.empty() || name.empty() || config::string(row, "scope") != "global" ||
+            (bridges.contains(name) && !softap_bridge(name))) continue;
         bool host = false;
         for (const auto& prefix : host_interface_prefixes()) if (name.starts_with(prefix)) { host = true; break; }
         if (!host || config::integer(row, "metric") == pbridge_offload_metric || config::boolean(row, "temporary")) continue;
