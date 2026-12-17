@@ -70,6 +70,7 @@ std::vector<PolicyRule> policy_rules(bool ipv6) {
                     case FRA_FWMASK: rule.mask = scalar<uint32_t>(a); if (*rule.mask) rule.plain = false; break;
                     case FRA_SUPPRESS_PREFIXLEN:
                     case FRA_SUPPRESS_IFGROUP: if (scalar<uint32_t>(a) != UINT32_MAX) rule.plain = false; break;
+                    case FRA_OIFNAME: rule.has_output = true; rule.plain = false; break;
                     case FRA_PAD: if (RTA_PAYLOAD(a)) rule.plain = false; break;
                     default: rule.plain = false; break;
                 }
@@ -83,9 +84,20 @@ std::vector<PolicyRule> policy_rules(bool ipv6) {
 std::vector<uint32_t> local_app_tables(const std::vector<PolicyRule>& rules) {
     std::vector<uint32_t> result;
     std::set<uint32_t> seen;
-    for (const auto& rule : rules)
-        if (rule.lookup && rule.input == "lo" && rule.mask && rule.mark.value_or(0) == 0 && rule.table && seen.insert(rule.table).second)
-            result.push_back(rule.table);
+    auto accept = [](const PolicyRule& rule, bool global_unmarked) {
+        if (!rule.lookup || !rule.table || rule.has_output) return false;
+        if (!rule.mask || !*rule.mask || rule.mark.value_or(0) != 0) return false;
+        return global_unmarked ? rule.input.empty() : rule.input == "lo";
+    };
+    // Android netd keeps tethered/hotspot subnets in table local_network via
+    // unmarked global rules (no iif, e.g. 20000: fwmark 0x0/0x10000 lookup
+    // local_network). Evaluate those directly-connected tables before iif=lo
+    // VPN/default tables so return traffic to hotspot clients is not hijacked
+    // out the upstream default gateway.
+    for (const bool global_unmarked : {true, false})
+        for (const auto& rule : rules)
+            if (accept(rule, global_unmarked) && seen.insert(rule.table).second)
+                result.push_back(rule.table);
     return result;
 }
 void change_policy_rule(const PolicyRule& rule, bool add) {
