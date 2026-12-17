@@ -33,6 +33,8 @@
 #include "pkg/disk_operation.h"
 #include "pkg/disk_inspection.h"
 #include "web/disk_operations.h"
+#include "web/windows_operations.h"
+#include "pkg/windows_operation.h"
 #include "web/agent_operations.h"
 #include "agent/rescue_sessions.h"
 #include "web/network_configuration.h"
@@ -501,6 +503,7 @@ int main(int argc, char** argv) {
             // Declared after vms/tasks: destroyed first, while both still exist.
             std::unique_ptr<droidvm::ConfigurationService> configuration;
             std::unique_ptr<droidvm::pkg::DiskOperationService> disk_operations;
+            std::unique_ptr<droidvm::pkg::WindowsOperationService> windows_service;
             droidvm::NetworkConfigService* network_config = nullptr; // owned by networks or configuration
             std::string tool_data_dir;
 #ifdef DROIDVM_PLATFORM_SERVICES
@@ -854,7 +857,16 @@ int main(int argc, char** argv) {
             if (disk_defaults) dispatcher.set_disk_defaults(disk_defaults.get());
             if (usb_acm) dispatcher.set_usb_acm(usb_acm.get());
             if (android_display) dispatcher.set_android_display(android_display.get());
-            if (configuration) dispatcher.set_configuration(configuration.get());
+            if (configuration) {
+                dispatcher.set_configuration(configuration.get());
+                droidvm::pkg::WindowsOperationContext win_ctx;
+                win_ctx.configuration = configuration.get();
+                win_ctx.data_dir = tool_data_dir.empty() ? std::string("/data/data/") + DROIDVM_PACKAGE_NAME : tool_data_dir;
+                win_ctx.cache_dir = win_ctx.data_dir + "/cache/uup";
+                win_ctx.log = [&](const char* level, const std::string& text) { if (log) log->write(level, text); };
+                windows_service = std::make_unique<droidvm::pkg::WindowsOperationService>(std::move(win_ctx));
+                dispatcher.set_windows_operations(windows_service.get());
+            }
             if (usb && dispatcher.config_uploads()) dispatcher.config_uploads()->bind_usb_rules(
                 [&](const droidvm::CallContext&) { return usb->rules_snapshot(); },
                 [&](const droidvm::CallContext&, const std::string& revision, const Json::Value& rules) {
@@ -1281,6 +1293,11 @@ int main(int argc, char** argv) {
                                 detail.vms, id, detail.state, detail.image, detail.effective_compression);
                         }
                         , true
+                        , (windows_service && windows_service->available()) ? droidvm::web::windows_operations(tasks,
+                            [&](const droidvm::CallContext& caller, const Json::Value& request, droidvm::TaskControl& control) {
+                                if (!windows_service) throw droidvm::ServiceError(droidvm::ErrorCode::unavailable, "Windows tools unavailable");
+                                return windows_service->execute(caller, request, control);
+                            }) : droidvm::web::BackgroundOperations{}
                     }, usb ? droidvm::web::usb_operations(tasks, [&](const droidvm::CallContext&, const droidvm::web::UsbOperation& operation) {
                         Json::Value params;
                         params["device"] = operation.sysfs;
@@ -1369,6 +1386,7 @@ int main(int argc, char** argv) {
 #endif
             cleanup.attempt("packages", [&] { if (packages) packages->shutdown(); }, report_failure);
             cleanup.attempt("disk operations", [&] { if (disk_operations) disk_operations->shutdown(); }, report_failure);
+            cleanup.attempt("windows operations", [&] { if (windows_service) windows_service->shutdown(); }, report_failure);
             if (!cleanup.attempt("tasks", [&] { tasks.shutdown(); }, report_failure)) incomplete_worker_shutdown();
             if (!cleanup.attempt("rescue sessions", [&] { close_rescue_sessions(rescue_sessions, vms); }, report_failure))
                 incomplete_worker_shutdown();
