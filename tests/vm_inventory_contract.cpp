@@ -2104,11 +2104,11 @@ void xring_o1_launch_contract() {
     // turnip is Mesa's Adreno driver and O1 is Mali: neither the render ICD nor the display
     // blit may be pointed at it, whatever the config and the host facts say.
     check(env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "no Adreno ICD for venus on O1");
-    check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == *host.system_vulkan_hal,
-        "a blit defaulting to turnip is read as the SoC's own Vulkan on O1");
+    check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == "libvulkan.so",
+        "a blit defaulting to turnip is read as the SoC's own Vulkan loader on O1");
     config["display_blit_provider"] = "TURNIP";
     launch = vm::crosvm_command(config, {}, {}, host);
-    check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == *host.system_vulkan_hal,
+    check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == "libvulkan.so",
         "an explicitly stored turnip blit is redirected the same way");
     host.system_vulkan_hal.reset();
     launch = vm::crosvm_command(config, {}, {}, host);
@@ -2200,8 +2200,8 @@ void daemon_bugfix_contracts() {
         host.system_vulkan_hal = "/vendor/lib64/hw/vulkan.mali.so";
         auto launch = vm::crosvm_command(cfg, {}, {}, host);
         check(env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "MT6991 Mali does not get Turnip render ICD");
-        check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == *host.system_vulkan_hal,
-            "MT6991 Mali redirects default TURNIP blit to system Vulkan");
+        check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == "libvulkan.so",
+            "MT6991 Mali redirects default TURNIP blit to the system Vulkan loader");
     }
 
     // #79 & #80: QEMU pflash0/pflash1 64 MiB gate, ramfb ROM check, smt=false default, cpu_model & big.LITTLE affinity.
