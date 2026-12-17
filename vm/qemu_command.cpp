@@ -4,13 +4,90 @@
 #include "qemu_command.h"
 #include "command_common.h"
 #include <algorithm>
+#include <climits>
+#include <map>
+#include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace droidvm::vm {
 namespace {
 using namespace command;
 constexpr int max_ports = 15; // VMXhciConfig.MAX_PORTS
+constexpr int64_t qemu_pflash_size = 64LL * 1024 * 1024;
 constexpr const char* pci = "disable-legacy=on,disable-modern=off";
+
+std::vector<int> parse_qemu_cpu_set(const std::string& spec) {
+    std::set<int> cpus;
+    const auto parse_part = [&](const std::string& raw) {
+        size_t begin = 0;
+        while (begin <= raw.size()) {
+            const auto comma = raw.find(',', begin);
+            auto token = trim(raw.substr(begin, comma == std::string::npos ? std::string::npos : comma - begin));
+            if (!token.empty()) {
+                const auto dash = token.find('-', 1);
+                if (dash == std::string::npos) {
+                    try {
+                        const auto v = config::java_long(token);
+                        if (v >= 0 && v < 4096) cpus.insert(static_cast<int>(v));
+                    } catch (const std::invalid_argument&) {}
+                } else {
+                    try {
+                        const auto lo = config::java_long(trim(token.substr(0, dash)));
+                        const auto hi = config::java_long(trim(token.substr(dash + 1)));
+                        if (lo >= 0 && hi >= lo && hi < 4096 && hi - lo < 4096)
+                            for (int64_t i = lo; i <= hi; ++i) cpus.insert(static_cast<int>(i));
+                    } catch (const std::invalid_argument&) {}
+                }
+            }
+            if (comma == std::string::npos) break;
+            begin = comma + 1;
+        }
+    };
+    const auto trimmed = trim(spec);
+    if (trimmed.empty()) return {};
+    size_t begin = 0;
+    while (begin <= trimmed.size()) {
+        const auto colon = trimmed.find(':', begin);
+        auto segment = trim(trimmed.substr(begin, colon == std::string::npos ? std::string::npos : colon - begin));
+        if (!segment.empty()) {
+            const auto eq = segment.find('=');
+            parse_part(eq == std::string::npos ? segment : segment.substr(eq + 1));
+        }
+        if (colon == std::string::npos) break;
+        begin = colon + 1;
+    }
+    return {cpus.begin(), cpus.end()};
+}
+
+// On big.LITTLE ARM64 hosts, KVM -cpu host queries the current physical core's
+// MIDR/feature registers; migrating threads across heterogeneous clusters makes
+// KVM_SET_ONE_REG fail with EINVAL. Pin QEMU to one homogeneous cluster.
+std::vector<int> auto_homogeneous_cluster(int64_t vcpus, const std::vector<CpuCore>& cores) {
+    if (cores.size() < 2) return {};
+    std::map<std::pair<int64_t, int64_t>, std::vector<int>> clusters;
+    for (const auto& core : cores) {
+        if (core.index < 0 || core.index >= 4096) continue;
+        clusters[{core.capacity, core.max_frequency_khz}].push_back(core.index);
+    }
+    if (clusters.size() <= 1) return {};
+    std::pair<int64_t, int64_t> best_key{};
+    std::vector<int> best_cpus;
+    bool best_fits = false;
+    for (auto& [key, list] : clusters) {
+        std::sort(list.begin(), list.end());
+        const bool fits = static_cast<int64_t>(list.size()) >= vcpus;
+        if (best_cpus.empty() ||
+            (fits && !best_fits) ||
+            (fits && best_fits && key > best_key) ||
+            (!fits && !best_fits && std::tuple(list.size(), key) > std::tuple(best_cpus.size(), best_key))) {
+            best_fits = fits;
+            best_key = key;
+            best_cpus = list;
+        }
+    }
+    return best_cpus;
+}
 
 std::string or_null(const std::optional<std::string>& text) { return text ? *text : "null"; }
 // VMPeripheralConfig.getUsb2Ports/getUsb3Ports, then qemuPorts.
@@ -147,7 +224,7 @@ struct Builder {
         }
         if (!any) add({"-device", std::string("virtio-net-pci,") + pci});
     }
-    void gpu() {
+    void gpu(QemuLaunch& launch) {
         const bool gpu_screen = screen_enabled(item, gpu0), fb_screen = screen_enabled(item, simplefb);
         if (gpu_screen) {
             const auto& screen = *find_screen(item, gpu0)->item;
@@ -161,7 +238,10 @@ struct Builder {
             }
             add({"-device", arg});
         }
-        if (fb_screen) add({"-device", "ramfb"});
+        if (fb_screen) {
+            if (host.qemu_ramfb_rom_exists) add({"-device", "ramfb"});
+            else launch.warnings.push_back("QEMU ramfb skipped: usr/share/qemu/vgabios-ramfb.bin is missing");
+        }
     }
     void vnc(QemuLaunch& launch) {
         for (const auto& screen : screens_of(item)) {
@@ -205,19 +285,30 @@ struct Builder {
         const bool confidential = protection == "PROTECTED_PROTECTED" || protection == "PROTECTED_WITHOUT_FIRMWARE";
         if (confidential) machine += ",confidential-guest-support=prot0";
         add({"-machine", machine});
-        std::string cpu = soft ? string(item, "cpu_model", "cortex-a710") : "host";
-        if (!boolean(item, "pmu", false)) cpu += ",pmu=off";
+        const auto configured_cpu = trim(string(item, "cpu_model", ""));
+        std::string cpu = !configured_cpu.empty() ? configured_cpu : (soft ? "cortex-a710" : "host");
+        if (!boolean(item, "pmu", false) && *hypervisor != "GUNYAH") cpu += ",pmu=off";
         add({"-cpu", cpu});
         const auto cpus = std::max<int64_t>(integer(item, "cpu_count", 1), 1);
-        const int64_t threads = boolean(item, "smt", true) && cpus % 2 == 0 ? 2 : 1;
+        const int64_t threads = boolean(item, "smt", false) && cpus % 2 == 0 ? 2 : 1;
         add({"-smp", decimal(cpus) + ",sockets=1,cores=" + decimal(cpus / threads) + ",threads=" + decimal(threads)});
+        launch.cpu_affinity = parse_qemu_cpu_set(string(item, "cpu_affinity", ""));
+        if (launch.cpu_affinity.empty() && *hypervisor == "KVM")
+            launch.cpu_affinity = auto_homogeneous_cluster(cpus, host.cpu_cores);
         add({"-m", decimal(std::max<int64_t>(integer(item, "memory_mb", 512), 64)) + "M"});
         if (confidential)
             add({"-object", "arm-confidential-guest,id=prot0,swiotlb-size=" + decimal(std::max<int64_t>(integer(item, "swiotlb_mb", 256), 1)) + "M"});
         if (boot.uefi) {
-            add({"-bios", boot.firmware.empty() ? path_join(root, "/usr/share/droidvm/edk2-qemu.fd") : boot.firmware});
-            if (boot.vars_enabled)
-                add({"-drive", "file=" + (boot.vars.empty() ? path_join(root, "/usr/share/droidvm/edk2-gunyah.vars.fd") : boot.vars) + ",if=pflash,format=raw"});
+            const auto firmware = boot.firmware.empty() ? path_join(root, "/usr/share/droidvm/edk2-qemu.fd") : boot.firmware;
+            const auto vars = boot.vars.empty() ? path_join(root, "/usr/share/droidvm/edk2-gunyah.vars.fd") : boot.vars;
+            if (boot.vars_enabled && host.qemu_firmware_size == qemu_pflash_size && host.pflash_vars_size == qemu_pflash_size) {
+                add({"-drive", "file=" + qemu_option_value(firmware) + ",if=pflash,unit=0,format=raw,readonly=on"});
+                add({"-drive", "file=" + qemu_option_value(vars) + ",if=pflash,unit=1,format=raw"});
+            } else {
+                add({"-bios", firmware});
+                if (boot.vars_enabled)
+                    launch.warnings.push_back("QEMU UEFI vars disabled: pflash requires 64 MiB code and vars images");
+            }
         }
         if (!boot.kernel.empty()) add({"-kernel", boot.kernel});
         if (!boot.initrd.empty()) add({"-initrd", boot.initrd});
@@ -235,7 +326,7 @@ struct Builder {
             networks();
             shared_dirs();
             audio();
-            gpu();
+            gpu(launch);
             vnc(launch);
         } else {
             add({"-chardev", "socket,id=agent0,path=" + or_null(run.agent_socket_path) + ",server=on,wait=off"});

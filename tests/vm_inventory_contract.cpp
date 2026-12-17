@@ -2133,6 +2133,127 @@ void xring_o1_launch_contract() {
     check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY").find("freedreno") != std::string::npos,
         "elsewhere a turnip blit stays turnip");
 }
+void daemon_bugfix_contracts() {
+    const auto has_flag = [](const std::vector<std::string>& argv, const std::string& flag) {
+        return std::find(argv.begin(), argv.end(), flag) != argv.end();
+    };
+    const auto arg_after = [](const std::vector<std::string>& argv, const std::string& flag) {
+        for (size_t i = 0; i + 1 < argv.size(); ++i) if (argv[i] == flag) return argv[i + 1];
+        return std::string();
+    };
+    const auto env_of = [](const vm::CrosvmLaunch& launch, const std::string& key) {
+        std::string value;
+        for (const auto& [k, v] : launch.env) if (k == key) value = v;
+        return value;
+    };
+
+    // #118: Unprotected GenieZone VM must not pass --swiotlb even if swiotlb_mb=256 is stored.
+    {
+        Json::Value cfg;
+        cfg["id"] = random_id(true); cfg["name"] = "gz-unprotected";
+        cfg["hypervisor"] = "GENIEZONE";
+        cfg["protected_vm"] = "PROTECTED_NORMAL";
+        cfg["swiotlb_mb"] = 256;
+        vm::HostFacts host; host.has_gzvm = true;
+        auto launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(!has_flag(launch.argv, "--swiotlb"), "unprotected GenieZone omits --swiotlb");
+        cfg["protected_vm"] = "PROTECTED_WITHOUT_FIRMWARE";
+        launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(arg_after(launch.argv, "--swiotlb") == "256", "protected GenieZone keeps --swiotlb 256");
+    }
+
+    // DRM2KGSL default drm-host-mb=64 when omitted, still respects explicit 0.
+    {
+        Json::Value cfg;
+        cfg["id"] = random_id(true); cfg["name"] = "drm2kgsl-default";
+        cfg["hypervisor"] = "GUNYAH";
+        cfg["protected_vm"] = "PSEUDO_UNPROTECTED";
+        cfg["gpu_backend"] = "GPU_VIRGLRENDERER";
+        cfg["gpu_mode"] = "NATIVE";
+        cfg["screens"]["gpu-0"]["enabled"] = true;
+        cfg["screens"]["gpu-0"]["exporter"] = "VNC";
+        vm::HostFacts host; host.has_gunyah = true;
+        auto launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(arg_after(launch.argv, "--pre-alloc").find("drm-host-mb=64") != std::string::npos,
+            "DRM2KGSL defaults to drm-host-mb=64");
+        cfg["gpu_drm2kgsl_pool_mb"] = 0;
+        launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(arg_after(launch.argv, "--pre-alloc").find("drm-host-mb") == std::string::npos,
+            "explicit gpu_drm2kgsl_pool_mb=0 suppresses drm-host-mb");
+    }
+
+    // #120: Non-Adreno Mali (e.g. MediaTek MT6991 with has_kgsl=false) never gets Turnip.
+    {
+        Json::Value cfg;
+        cfg["id"] = random_id(true); cfg["name"] = "mt6991-mali";
+        cfg["hypervisor"] = "GENIEZONE";
+        cfg["gpu_backend"] = "GPU_VIRGLRENDERER";
+        cfg["gpu_mode"] = "VULKAN";
+        cfg["screens"]["gpu-0"]["enabled"] = true;
+        cfg["screens"]["gpu-0"]["exporter"] = "VNC";
+        cfg["screens"]["gpu-0"]["transport_cap"] = "gpu";
+        vm::HostFacts host;
+        host.has_gzvm = true;
+        host.soc_name = "MT6991";
+        host.has_kgsl = false;
+        host.turnip_exists = true;
+        host.system_vulkan_hal = "/vendor/lib64/hw/vulkan.mali.so";
+        auto launch = vm::crosvm_command(cfg, {}, {}, host);
+        check(env_of(launch, "ANDROID_EMU_VK_LOADER_PATH").empty(), "MT6991 Mali does not get Turnip render ICD");
+        check(env_of(launch, "CROSVM_DISPLAY_VULKAN_LIBRARY") == *host.system_vulkan_hal,
+            "MT6991 Mali redirects default TURNIP blit to system Vulkan");
+    }
+
+    // #79 & #80: QEMU pflash0/pflash1 64 MiB gate, ramfb ROM check, smt=false default, cpu_model & big.LITTLE affinity.
+    {
+        Json::Value cfg;
+        cfg["id"] = random_id(true); cfg["name"] = "qemu-fixes";
+        cfg["hypervisor"] = "KVM";
+        cfg["cpu_count"] = 4;
+        cfg["cpu_model"] = "";
+        cfg["screens"]["simplefb"]["enabled"] = true;
+        cfg["screens"]["simplefb"]["exporter"] = "VNC";
+        vm::BootPlan boot;
+        boot.uefi = true;
+        boot.vars_enabled = true;
+        vm::HostFacts host;
+        host.has_kvm = true;
+        host.qemu_ramfb_rom_exists = false;
+        host.qemu_firmware_size = 3 * 1024 * 1024;
+        host.pflash_vars_size = 768 * 1024;
+        host.cpu_cores = {
+            {0, 512, 2000000}, {1, 512, 2000000}, {2, 512, 2000000}, {3, 512, 2000000},
+            {4, 1024, 2850000}, {5, 1024, 2850000}, {6, 1024, 2850000}, {7, 1024, 2850000},
+        };
+        auto qemu = vm::qemu_command(cfg, {}, boot, host);
+        check(arg_after(qemu.argv, "-cpu") == "host,pmu=off", "empty cpu_model falls back to host on KVM");
+        check(arg_after(qemu.argv, "-smp") == "4,sockets=1,cores=4,threads=1", "QEMU defaults smt to false on ARM64");
+        check(has_flag(qemu.argv, "-bios"), "mismatched pflash sizes fall back to -bios");
+        for (const auto& arg : qemu.argv) {
+            check(arg.find("if=pflash") == std::string::npos, "768 KiB vars file must not be attached as pflash0");
+            check(arg != "ramfb", "missing vgabios-ramfb.bin skips -device ramfb");
+        }
+        check((qemu.cpu_affinity == std::vector<int>{4, 5, 6, 7}),
+            "heterogeneous big.LITTLE KVM host auto-pins QEMU to homogeneous big cluster");
+
+        // 64 MiB AAVMF pair switches cleanly to pflash0(unit=0,readonly=on) + pflash1(unit=1) without -bios.
+        host.qemu_firmware_size = 64LL * 1024 * 1024;
+        host.pflash_vars_size = 64LL * 1024 * 1024;
+        host.qemu_ramfb_rom_exists = true;
+        cfg["cpu_affinity"] = "0=1,2:1=3";
+        qemu = vm::qemu_command(cfg, {}, boot, host);
+        check(!has_flag(qemu.argv, "-bios"), "64 MiB pflash pair omits -bios");
+        bool has_p0 = false, has_p1 = false, has_ramfb = false;
+        for (const auto& arg : qemu.argv) {
+            has_p0 = has_p0 || (arg.find("if=pflash,unit=0,format=raw,readonly=on") != std::string::npos);
+            has_p1 = has_p1 || (arg.find("if=pflash,unit=1,format=raw") != std::string::npos);
+            has_ramfb = has_ramfb || arg == "ramfb";
+        }
+        check(has_p0 && has_p1, "64 MiB AAVMF pair emits unit=0 readonly and unit=1 writable");
+        check(has_ramfb, "present vgabios-ramfb.bin emits -device ramfb");
+        check((qemu.cpu_affinity == std::vector<int>{1, 2, 3}), "explicit cpu_affinity overrides auto cluster");
+    }
+}
 int main() {
     if (std::getenv("DROIDVM_TEST_CROSVM"))
         return run({{"crosvm_disk_capability_process", crosvm_disk_capability_process}});
@@ -2196,5 +2317,6 @@ int main() {
         {"persistent_busy_and_unchanged", persistent_busy_and_unchanged},
         {"persistent_publication_and_writers", persistent_publication_and_writers},
         {"revisioned_batch_adapter", revisioned_batch_adapter},
-        {"xring_o1_launch_contract", xring_o1_launch_contract}});
+        {"xring_o1_launch_contract", xring_o1_launch_contract},
+        {"daemon_bugfix_contracts", daemon_bugfix_contracts}});
 }
