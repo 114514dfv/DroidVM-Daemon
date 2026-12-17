@@ -66,7 +66,138 @@ struct ProcessOutcome {
 std::string progress_unit_for(const std::string& phase) {
     if (phase == "apply_windows") return "bytes";
     if (phase == "fetch" || phase == "download") return "bytes";
+    if (phase == "convert_disk") return "percent";
     return "items";
+}
+
+std::string qemu_img_format_for(const std::string& fmt) {
+    if (fmt == "vhd") return "vpc";
+    if (fmt == "vhdx") return "vhdx";
+    if (fmt == "raw") return "raw";
+    return "qcow2";
+}
+
+std::optional<TaskCompletion> convert_disk_with_qemu_img(
+    const std::string& data_dir,
+    const std::string& src_fmt,
+    const std::string& src_path,
+    const std::string& dst_fmt,
+    const std::string& dst_path,
+    TaskControl& control,
+    const std::atomic<bool>& stopping) {
+    std::string qemu_img = data_dir.empty()
+        ? std::string("qemu-img")
+        : path_join(data_dir, "usr/bin/qemu-img");
+    if (!data_dir.empty() && access(qemu_img.c_str(), X_OK) != 0) {
+        return TaskCompletion::failure(ErrorCode::unavailable,
+            "qemu-img binary not available for " + dst_fmt + " conversion");
+    }
+    const std::string qemu_out_fmt = qemu_img_format_for(dst_fmt);
+    std::vector<std::string> args = {
+        "convert", "-p", "-f", src_fmt, "-O", qemu_out_fmt, src_path, dst_path
+    };
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(qemu_img.data());
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    Fd devnull(open("/dev/null", O_RDONLY | O_CLOEXEC));
+    droidvm_process_options opts{};
+    opts.argv = argv.data();
+    opts.stdio[0] = devnull.get();
+    opts.stdio[1] = -1;
+    opts.stdio[2] = -1;
+    opts.new_process_group = 1;
+
+    droidvm_process_result spawned{};
+    if (droidvm_process_spawn(&opts, &spawned) != 0) {
+        return TaskCompletion::failure(ErrorCode::unavailable,
+            "Failed to launch qemu-img (errno=" + std::to_string(spawned.exec_errno) + ")");
+    }
+    Fd out_fd(spawned.pipes[1]);
+    Fd err_fd(spawned.pipes[2]);
+    const pid_t pid = spawned.pid;
+    if (out_fd.get() >= 0) fcntl(out_fd.get(), F_SETFL, O_NONBLOCK);
+    if (err_fd.get() >= 0) fcntl(err_fd.get(), F_SETFL, O_NONBLOCK);
+
+    control.progress({"convert_disk", "percent", 0, 100});
+    std::string out_buf, err_buf;
+    bool cancelled = false, term_sent = false, reaped = false;
+    int exit_code = -1, term_ticks = 0;
+
+    auto parse_pct = [&](const std::string& chunk) {
+        out_buf += chunk;
+        size_t pos = 0;
+        while ((pos = out_buf.find("/100%)")) != std::string::npos) {
+            size_t lp = out_buf.rfind('(', pos);
+            if (lp != std::string::npos && lp + 1 < pos) {
+                try {
+                    double pct = std::stod(out_buf.substr(lp + 1, pos - lp - 1));
+                    uint64_t val = static_cast<uint64_t>(std::clamp(pct, 0.0, 100.0));
+                    control.progress({"convert_disk", "percent", val, 100});
+                } catch (...) {}
+            }
+            out_buf.erase(0, pos + 6);
+        }
+        if (out_buf.size() > 256) out_buf.erase(0, out_buf.size() - 128);
+    };
+
+    while (out_fd.get() >= 0 || err_fd.get() >= 0 || !reaped) {
+        if ((control.cancellation_requested() || stopping.load()) && !term_sent) {
+            cancelled = true;
+            kill(-pid, SIGTERM);
+            term_sent = true;
+        }
+        struct pollfd fds[2]{};
+        nfds_t count = 0;
+        if (out_fd.get() >= 0) fds[count++] = {out_fd.get(), POLLIN, 0};
+        if (err_fd.get() >= 0) fds[count++] = {err_fd.get(), POLLIN, 0};
+        if (count > 0) {
+            (void)poll(fds, count, 150);
+            char buf[2048];
+            for (nfds_t i = 0; i < count; ++i) {
+                if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+                const bool is_out = fds[i].fd == out_fd.get();
+                for (;;) {
+                    ssize_t n = read(fds[i].fd, buf, sizeof(buf));
+                    if (n > 0) {
+                        if (is_out) parse_pct(std::string(buf, static_cast<size_t>(n)));
+                        else if (err_buf.size() < 4096) err_buf.append(buf, static_cast<size_t>(n));
+                    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        if (is_out) out_fd = Fd{};
+                        else err_fd = Fd{};
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if (!reaped) {
+            usleep(50000);
+        }
+        if (!reaped) {
+            int code = -1;
+            if (droidvm_process_wait(pid, 0, &code) == 1) {
+                exit_code = code;
+                reaped = true;
+            } else if (term_sent && ++term_ticks >= 30) {
+                kill(-pid, SIGKILL);
+            }
+        }
+    }
+    if (cancelled) {
+        unlink(dst_path.c_str());
+        return TaskCompletion::cancelled();
+    }
+    if (exit_code != 0) {
+        unlink(dst_path.c_str());
+        while (!err_buf.empty() && (err_buf.back() == '\n' || err_buf.back() == '\r')) err_buf.pop_back();
+        return TaskCompletion::failure(ErrorCode::internal,
+            err_buf.empty() ? ("qemu-img convert to " + dst_fmt + " failed") : err_buf.substr(0, 512));
+    }
+    control.progress({"convert_disk", "percent", 100, 100});
+    return std::nullopt;
 }
 
 bool parse_json_object(const std::string& text, Json::Value& out) {
@@ -1365,9 +1496,9 @@ TaskCompletion WindowsOperationService::execute(
             return TaskCompletion::failure(ErrorCode::unavailable, "Failed to create UUP cache directory: " + ec.message());
         }
 
-        if (output_kind == "iso") {
+        if (output_kind == "iso" || output_kind == "wim" || output_kind == "esd") {
             std::vector<std::string> args{
-                "uup", "iso",
+                "uup", output_kind,
                 "--cache-dir", cache_dir,
                 "--architecture", request["architecture"].asString(),
                 "--language", request["language"].asString(),
@@ -1379,27 +1510,37 @@ TaskCompletion WindowsOperationService::execute(
                 args.push_back("--catalog-build");
                 args.push_back(request["catalogBuild"].asString());
             }
-            control.progress({"uup_iso", "bytes", 0, std::nullopt});
+            if (request.isMember("integrateUpdates") && !request["integrateUpdates"].asBool()) {
+                args.push_back("--base-only");
+            }
+            if (request.get("offline", false).asBool()) {
+                args.push_back("--offline");
+            }
+            control.progress({"uup_" + output_kind, "bytes", 0, std::nullopt});
             const auto outcome = run_wintool(tool, args, true, control, *stopping_);
             if (outcome.cancelled) {
                 unlink(output_path.c_str());
                 return TaskCompletion::cancelled();
             }
             if (outcome.exit_code != 0) {
-                const auto err = trim_error(outcome, "Failed to build Windows ISO from UUP");
+                const auto err = trim_error(outcome, "Failed to export Windows " + output_kind + " from UUP");
                 if (err.find("unknown") != std::string::npos || err.find("usage") != std::string::npos) {
                     return TaskCompletion::failure(
                         ErrorCode::unavailable,
-                        "Current wintool binary does not support UUP-to-ISO export yet (use bootable disk image or upgrade wintool)");
+                        "Current wintool binary does not support UUP-to-" + output_kind + " export yet (use QCOW2/RAW/VHD/VHDX or upgrade wintool)");
                 }
                 return TaskCompletion::failure(map_error_code(outcome), err);
             }
             Json::Value result(Json::objectValue);
             result["action"] = action;
             result["outputPath"] = output_path;
-            result["message"] = "Windows ISO image created from UUP";
+            result["message"] = "Windows " + output_kind + " image created from UUP";
             return TaskCompletion::success(std::move(result));
         }
+
+        const bool needs_convert = (output_kind == "raw" || output_kind == "vhd" || output_kind == "vhdx");
+        const std::string build_target = needs_convert ? (output_path + ".tmp.qcow2") : output_path;
+        if (needs_convert) unlink(build_target.c_str());
 
         std::vector<std::string> args{
             "uup", "build",
@@ -1407,7 +1548,7 @@ TaskCompletion WindowsOperationService::execute(
             "--architecture", request["architecture"].asString(),
             "--language", request["language"].asString(),
             "--edition", request["edition"].asString(),
-            "--output", output_path,
+            "--output", build_target,
             "--allow-http",
         };
         if (request["catalogBuild"].isString() && !request["catalogBuild"].asString().empty()) {
@@ -1434,14 +1575,22 @@ TaskCompletion WindowsOperationService::execute(
         control.progress({"uup_build", "bytes", 0, std::nullopt});
         const auto outcome = run_wintool(tool, args, true, control, *stopping_);
         if (outcome.cancelled) {
-            unlink(output_path.c_str());
+            unlink(build_target.c_str());
             return TaskCompletion::cancelled();
         }
         if (outcome.exit_code != 0) {
+            if (needs_convert) unlink(build_target.c_str());
             return TaskCompletion::failure(map_error_code(outcome), trim_error(outcome, "Failed to build Windows disk from UUP"));
         }
-        if (auto post_err = apply_post_build_personalization(output_path); post_err.has_value()) {
+        if (auto post_err = apply_post_build_personalization(build_target); post_err.has_value()) {
+            if (needs_convert) unlink(build_target.c_str());
             return std::move(*post_err);
+        }
+        if (needs_convert) {
+            auto conv_err = convert_disk_with_qemu_img(
+                context_.data_dir, "qcow2", build_target, output_kind, output_path, control, *stopping_);
+            unlink(build_target.c_str());
+            if (conv_err.has_value()) return std::move(*conv_err);
         }
         Json::Value result(Json::objectValue);
         result["action"] = action;
@@ -1452,13 +1601,49 @@ TaskCompletion WindowsOperationService::execute(
 
     if (action == "build-disk") {
         const auto output_path = request["outputPath"].asString();
+        const auto fmt = request["format"].asString();
+        if (fmt == "wim" || fmt == "esd") {
+            std::vector<std::string> args{
+                "export",
+                request["sourcePath"].asString(),
+                "--index", std::to_string(request["index"].asUInt()),
+                "--output", output_path,
+                "--format", fmt,
+            };
+            control.progress({"export_" + fmt, "bytes", 0, std::nullopt});
+            const auto outcome = run_wintool(tool, args, true, control, *stopping_);
+            if (outcome.cancelled) {
+                unlink(output_path.c_str());
+                return TaskCompletion::cancelled();
+            }
+            if (outcome.exit_code != 0) {
+                const auto err = trim_error(outcome, "Failed to export " + fmt + " image");
+                if (err.find("unknown") != std::string::npos || err.find("usage") != std::string::npos) {
+                    return TaskCompletion::failure(
+                        ErrorCode::unavailable,
+                        "Current wintool binary does not support " + fmt + " export yet (use QCOW2/RAW/VHD/VHDX or upgrade wintool)");
+                }
+                return TaskCompletion::failure(map_error_code(outcome), err);
+            }
+            Json::Value result(Json::objectValue);
+            result["action"] = action;
+            result["outputPath"] = output_path;
+            result["message"] = "Windows " + fmt + " image exported";
+            return TaskCompletion::success(std::move(result));
+        }
+
+        const bool needs_convert = (fmt == "vhd" || fmt == "vhdx");
+        const std::string build_target = needs_convert ? (output_path + ".tmp.qcow2") : output_path;
+        const std::string wintool_fmt = needs_convert ? "qcow2" : fmt;
+        if (needs_convert) unlink(build_target.c_str());
+
         std::vector<std::string> args{
             "build",
             request["sourcePath"].asString(),
-            "--output", output_path,
+            "--output", build_target,
             "--index", std::to_string(request["index"].asUInt()),
             "--size-mib", std::to_string(request["sizeMib"].asUInt()),
-            "--format", request["format"].asString(),
+            "--format", wintool_fmt,
         };
         if (request["sectorSize"].isUInt()) {
             args.push_back("--sector-size");
@@ -1470,14 +1655,22 @@ TaskCompletion WindowsOperationService::execute(
         control.progress({"build_disk", "bytes", 0, std::nullopt});
         const auto outcome = run_wintool(tool, args, true, control, *stopping_);
         if (outcome.cancelled) {
-            unlink(output_path.c_str());
+            unlink(build_target.c_str());
             return TaskCompletion::cancelled();
         }
         if (outcome.exit_code != 0) {
+            if (needs_convert) unlink(build_target.c_str());
             return TaskCompletion::failure(map_error_code(outcome), trim_error(outcome, "Failed to build Windows disk"));
         }
-        if (auto post_err = apply_post_build_personalization(output_path); post_err.has_value()) {
+        if (auto post_err = apply_post_build_personalization(build_target); post_err.has_value()) {
+            if (needs_convert) unlink(build_target.c_str());
             return std::move(*post_err);
+        }
+        if (needs_convert) {
+            auto conv_err = convert_disk_with_qemu_img(
+                context_.data_dir, "qcow2", build_target, fmt, output_path, control, *stopping_);
+            unlink(build_target.c_str());
+            if (conv_err.has_value()) return std::move(*conv_err);
         }
         Json::Value result(Json::objectValue);
         result["action"] = action;
@@ -1731,7 +1924,8 @@ TaskCompletion WindowsOperationService::execute(
         request["mode"].asString() == "scan-health-readonly");
     const bool is_readonly_remove_pkg = action == "remove-package" && request.get("planOnly", false).asBool();
     const bool writable = action != "inspect-disk" && action != "list-capabilities" &&
-                          action != "list-disk-files" && action != "driver-info" &&
+                          action != "list-disk-files" && action != "disk-fs-read" &&
+                          action != "disk-fs-extract" && action != "driver-info" &&
                           action != "verify-disk" && action != "list-features" &&
                           action != "feature-info" && action != "list-packages" &&
                           action != "package-info" && action != "capability-info" &&
@@ -1820,11 +2014,14 @@ TaskCompletion WindowsOperationService::execute(
         control.progress({"list_disk_files", "items", 0, std::nullopt});
         const std::string partition = request.get("partition", "windows").asString();
         const std::string dir_path = request.get("path", "\\").asString();
+        const std::string query = request["query"].isString() ? request["query"].asString() : std::string();
         try {
-            const auto listing = list_windows_disk_directory(binding.path, partition, dir_path);
+            const auto listing = list_windows_disk_directory(binding.path, partition, dir_path, query);
             Json::Value disk_files(Json::objectValue);
             disk_files["partition"] = listing.partition;
             disk_files["path"] = listing.path;
+            disk_files["totalCount"] = listing.total_count;
+            disk_files["truncated"] = listing.truncated;
             Json::Value entries(Json::arrayValue);
             for (const auto& entry : listing.entries) {
                 Json::Value row(Json::objectValue);
@@ -1839,6 +2036,54 @@ TaskCompletion WindowsOperationService::execute(
             result["action"] = action;
             result["diskId"] = disk_id;
             result["diskFiles"] = std::move(disk_files);
+            return TaskCompletion::success(std::move(result));
+        } catch (const std::exception& e) {
+            return TaskCompletion::failure(ErrorCode::invalid_argument, e.what());
+        }
+    }
+
+    if (action == "disk-fs-read") {
+        control.progress({"disk_fs_read", "bytes", 0, std::nullopt});
+        const std::string partition = request.get("partition", "windows").asString();
+        const std::string file_path = request["path"].asString();
+        const size_t max_bytes = request["maxBytes"].isUInt() ? request["maxBytes"].asUInt() : 65536u;
+        try {
+            const auto preview = read_windows_disk_file_preview(binding.path, partition, file_path, max_bytes);
+            Json::Value payload(Json::objectValue);
+            payload["partition"] = preview.partition;
+            payload["path"] = preview.path;
+            payload["size"] = std::to_string(preview.size);
+            payload["truncated"] = preview.truncated;
+            payload["isBinary"] = preview.is_binary;
+            payload["content"] = preview.content;
+            Json::Value result(Json::objectValue);
+            result["action"] = action;
+            result["diskId"] = disk_id;
+            result["payload"] = std::move(payload);
+            return TaskCompletion::success(std::move(result));
+        } catch (const std::exception& e) {
+            return TaskCompletion::failure(ErrorCode::invalid_argument, e.what());
+        }
+    }
+
+    if (action == "disk-fs-extract") {
+        control.progress({"disk_fs_extract", "bytes", 0, std::nullopt});
+        const std::string partition = request.get("partition", "windows").asString();
+        const std::string file_path = request["path"].asString();
+        const std::string out_path = request["outputPath"].asString();
+        try {
+            const uint64_t written = extract_windows_disk_file(binding.path, partition, file_path, out_path);
+            Json::Value payload(Json::objectValue);
+            payload["partition"] = partition;
+            payload["path"] = file_path;
+            payload["outputPath"] = out_path;
+            payload["bytes"] = std::to_string(written);
+            Json::Value result(Json::objectValue);
+            result["action"] = action;
+            result["diskId"] = disk_id;
+            result["outputPath"] = out_path;
+            result["payload"] = std::move(payload);
+            result["message"] = "Extracted file to " + out_path;
             return TaskCompletion::success(std::move(result));
         } catch (const std::exception& e) {
             return TaskCompletion::failure(ErrorCode::invalid_argument, e.what());
@@ -2149,6 +2394,18 @@ TaskCompletion WindowsOperationService::execute(
         args = {"image", "import-default-app-associations", binding.path, request["filePath"].asString()};
     } else if (action == "remove-default-associations") {
         args = {"image", "remove-default-app-associations", binding.path};
+    } else if (action == "disk-fs-write") {
+        args = {"image", "fs-put", binding.path, request["partition"].asString(),
+                request["sourcePath"].asString(), request["path"].asString()};
+    } else if (action == "disk-fs-mkdir") {
+        args = {"image", "fs-mkdir", binding.path, request["partition"].asString(),
+                request["path"].asString()};
+    } else if (action == "disk-fs-delete") {
+        args = {"image", "fs-rm", binding.path, request["partition"].asString(),
+                request["path"].asString()};
+    } else if (action == "disk-fs-rename") {
+        args = {"image", "fs-mv", binding.path, request["partition"].asString(),
+                request["path"].asString(), request["newPath"].asString()};
     } else {
         return TaskCompletion::failure(ErrorCode::invalid_argument, "Unsupported Windows operation");
     }

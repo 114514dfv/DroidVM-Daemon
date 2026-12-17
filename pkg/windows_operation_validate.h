@@ -79,7 +79,7 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
     } else if (action == "uup-build") {
         allow_only({
             "action", "architecture", "catalogBuild", "language", "edition", "outputKind",
-            "outputPath", "sizeMib", "sectorSize", "integrateUpdates", "offline",
+            "outputPath", "sizeMib", "sectorSize", "dataOnly", "integrateUpdates", "offline",
             "unattendPath", "unattendXml", "driverPath", "driverPaths",
             "bcdTestSigning", "bcdNoIntegrityChecks", "bcdDebug",
         });
@@ -104,7 +104,8 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
             invalid();
         normalized["edition"] = edition;
         const auto kind = text(op["outputKind"], 16);
-        if (kind != "disk" && kind != "iso") invalid();
+        if (kind != "disk" && kind != "qcow2" && kind != "raw" && kind != "vhd" && kind != "vhdx"
+            && kind != "iso" && kind != "wim" && kind != "esd") invalid();
         normalized["outputKind"] = kind;
         normalized["outputPath"] = abs_path(op["outputPath"]);
         if (op.isMember("sizeMib")) {
@@ -231,11 +232,15 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
         normalized["outputPath"] = abs_path(op["outputPath"]);
         if (!op["index"].isUInt() || op["index"].asUInt() < 1 || op["index"].asUInt() > 64) invalid();
         normalized["index"] = op["index"].asUInt();
-        if (!op["sizeMib"].isUInt() || op["sizeMib"].asUInt() < 8192 || op["sizeMib"].asUInt() > 4194304) invalid();
-        normalized["sizeMib"] = op["sizeMib"].asUInt();
         const auto fmt = text(op["format"], 16);
-        if (fmt != "qcow2" && fmt != "raw") invalid();
+        if (fmt != "qcow2" && fmt != "raw" && fmt != "vhd" && fmt != "vhdx"
+            && fmt != "wim" && fmt != "esd") invalid();
         normalized["format"] = fmt;
+        const bool is_archive = (fmt == "wim" || fmt == "esd");
+        if (!is_archive || op.isMember("sizeMib")) {
+            if (!op["sizeMib"].isUInt() || op["sizeMib"].asUInt() < 8192 || op["sizeMib"].asUInt() > 4194304) invalid();
+            normalized["sizeMib"] = op["sizeMib"].asUInt();
+        }
         if (op.isMember("sectorSize")) {
             if (!op["sectorSize"].isUInt() ||
                 (op["sectorSize"].asUInt() != 512 && op["sectorSize"].asUInt() != 4096)) invalid();
@@ -378,7 +383,7 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
             normalized["includeInboxDrivers"] = op["includeInboxDrivers"].asBool();
         }
     } else if (action == "list-disk-files") {
-        allow_only({"action", "diskId", "partition", "path"});
+        allow_only({"action", "diskId", "partition", "path", "query"});
         normalized["diskId"] = id(op["diskId"]);
         std::string part = "windows";
         if (op.isMember("partition")) {
@@ -394,6 +399,53 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
             if (p.empty()) p = "\\";
         }
         normalized["path"] = p;
+        if (op.isMember("query") && !op["query"].isNull()) {
+            if (!op["query"].isString() || op["query"].asString().size() > 128 ||
+                op["query"].asString().find('\0') != std::string::npos) invalid();
+            if (!op["query"].asString().empty()) normalized["query"] = op["query"].asString();
+        }
+    } else if (action == "disk-fs-read") {
+        allow_only({"action", "diskId", "partition", "path", "maxBytes"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto part = op.isMember("partition") ? text(op["partition"], 16) : std::string("windows");
+        if (part != "windows" && part != "esp") invalid();
+        normalized["partition"] = part;
+        normalized["path"] = text(op["path"], 1024);
+        if (op.isMember("maxBytes")) {
+            if (!op["maxBytes"].isUInt() || op["maxBytes"].asUInt() < 1 || op["maxBytes"].asUInt() > 262144) invalid();
+            normalized["maxBytes"] = op["maxBytes"].asUInt();
+        }
+    } else if (action == "disk-fs-extract") {
+        allow_only({"action", "diskId", "partition", "path", "outputPath"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto part = op.isMember("partition") ? text(op["partition"], 16) : std::string("windows");
+        if (part != "windows" && part != "esp") invalid();
+        normalized["partition"] = part;
+        normalized["path"] = text(op["path"], 1024);
+        normalized["outputPath"] = abs_path(op["outputPath"]);
+    } else if (action == "disk-fs-write") {
+        allow_only({"action", "diskId", "partition", "path", "sourcePath"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto part = op.isMember("partition") ? text(op["partition"], 16) : std::string("windows");
+        if (part != "windows" && part != "esp") invalid();
+        normalized["partition"] = part;
+        normalized["path"] = text(op["path"], 1024);
+        normalized["sourcePath"] = abs_path(op["sourcePath"]);
+    } else if (action == "disk-fs-mkdir" || action == "disk-fs-delete") {
+        allow_only({"action", "diskId", "partition", "path"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto part = op.isMember("partition") ? text(op["partition"], 16) : std::string("windows");
+        if (part != "windows" && part != "esp") invalid();
+        normalized["partition"] = part;
+        normalized["path"] = text(op["path"], 1024);
+    } else if (action == "disk-fs-rename") {
+        allow_only({"action", "diskId", "partition", "path", "newPath"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto part = op.isMember("partition") ? text(op["partition"], 16) : std::string("windows");
+        if (part != "windows" && part != "esp") invalid();
+        normalized["partition"] = part;
+        normalized["path"] = text(op["path"], 1024);
+        normalized["newPath"] = text(op["newPath"], 1024);
     } else if (action == "reset-specialize" || action == "list-capabilities") {
         allow_only({"action", "diskId"});
         normalized["diskId"] = id(op["diskId"]);
