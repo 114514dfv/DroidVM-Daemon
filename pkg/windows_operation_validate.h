@@ -780,6 +780,27 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
         allow_only({"action", "diskId", "bcdPath", "inputPath"});
         bcd_target();
         normalized["inputPath"] = abs_path(op["inputPath"]);
+    } else if (action == "reg-list" || action == "reg-create-key" || action == "reg-delete-key") {
+        allow_only({"action", "diskId", "key"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto key = text(op["key"], 512);
+        if (key.size() < 5 || key.front() == '-') invalid();
+        normalized["key"] = key;
+    } else if (action == "reg-delete-value") {
+        allow_only({"action", "diskId", "key", "name"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto key = text(op["key"], 512);
+        if (key.size() < 5 || key.front() == '-') invalid();
+        if (!op["name"].isString() || op["name"].asString().size() > 256 ||
+            op["name"].asString().find('\0') != std::string::npos) invalid();
+        normalized["key"] = key;
+        normalized["name"] = op["name"].asString();
+    } else if (action == "catalog-install-package") {
+        allow_only({"action", "diskId", "updateId"});
+        normalized["diskId"] = id(op["diskId"]);
+        const auto uid = text(op["updateId"], 64);
+        if (uid.empty() || uid.front() == '-') invalid();
+        normalized["updateId"] = uid;
     } else if (action == "set-registry") {
         allow_only({"action", "diskId", "key", "name", "valueType", "data"});
         normalized["diskId"] = id(op["diskId"]);

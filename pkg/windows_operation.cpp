@@ -906,6 +906,7 @@ Json::Value build_disk_inspection(
     out["editionId"] = as_string(info_raw["EditionID"]).substr(0, 64);
     out["displayVersion"] = as_string(info_raw["DisplayVersion"]).substr(0, 64);
     out["productName"] = as_string(info_raw["ProductName"]).substr(0, 128);
+    out["architecture"] = as_string(info_raw["architecture"]).substr(0, 32);
 
     Json::Value drivers(Json::arrayValue);
     if (drivers_raw.isObject() && drivers_raw["drivers"].isArray()) {
@@ -1736,6 +1737,7 @@ TaskCompletion WindowsOperationService::execute(
                           action != "package-info" && action != "capability-info" &&
                           action != "list-appx" && action != "export-driver" &&
                           action != "get-system-state" && action != "get-default-associations" &&
+                          action != "reg-list" &&
                           !is_readonly_component && !is_readonly_remove_pkg;
     const auto binding = bind_registered_disk(context_.configuration, caller, disk_id, writable);
 
@@ -1756,6 +1758,61 @@ TaskCompletion WindowsOperationService::execute(
         result["action"] = action;
         result["diskId"] = disk_id;
         result["driverDetail"] = build_driver_detail(raw);
+        return TaskCompletion::success(std::move(result));
+    }
+
+    if (action == "catalog-install-package") {
+        TempDirGuard dl_tmp;
+        try {
+            dl_tmp.path = make_temp_dir(resolve_cache_root(), "wucpkg");
+        } catch (const std::exception& e) {
+            return TaskCompletion::failure(ErrorCode::internal, e.what());
+        }
+        control.progress({"catalog_download", "items", 0, 2});
+        const auto dl_out = run_wintool(
+            tool, {"catalog", "download", request["updateId"].asString(), dl_tmp.path},
+            false, control, *stopping_);
+        if (dl_out.cancelled) return TaskCompletion::cancelled();
+        if (dl_out.exit_code != 0) {
+            return TaskCompletion::failure(map_error_code(dl_out), trim_error(dl_out, "Failed to download update package"));
+        }
+        std::vector<std::string> pkg_files;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dl_tmp.path, ec)) {
+            if (!entry.is_regular_file()) continue;
+            std::string ext = entry.path().extension().string();
+            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".msu" || ext == ".cab" || ext == ".esd") {
+                pkg_files.push_back(entry.path().string());
+            }
+        }
+        if (pkg_files.empty()) {
+            return TaskCompletion::failure(ErrorCode::invalid_argument, "No installable .msu/.cab/.esd package files in update");
+        }
+        std::sort(pkg_files.begin(), pkg_files.end());
+        Json::Value installed(Json::arrayValue);
+        for (size_t i = 0; i < pkg_files.size(); ++i) {
+            control.progress({"add_package", "items", static_cast<uint64_t>(i + 1), static_cast<uint64_t>(pkg_files.size() + 1)});
+            const auto add_out = run_wintool(
+                tool, {"image", "add-package", binding.path, pkg_files[i]},
+                true, control, *stopping_);
+            if (add_out.cancelled) return TaskCompletion::cancelled();
+            if (add_out.exit_code != 0) {
+                return TaskCompletion::failure(map_error_code(add_out), trim_error(add_out, "Failed to install update package"));
+            }
+            Json::Value item;
+            if (parse_json_object(add_out.stdout_text, item)) {
+                installed.append(std::move(item));
+            }
+        }
+        Json::Value payload(Json::objectValue);
+        payload["update_id"] = request["updateId"].asString();
+        payload["installed"] = std::move(installed);
+        payload["count"] = static_cast<Json::UInt64>(pkg_files.size());
+        Json::Value result(Json::objectValue);
+        result["action"] = action;
+        result["diskId"] = disk_id;
+        result["payload"] = std::move(payload);
         return TaskCompletion::success(std::move(result));
     }
 
@@ -2064,6 +2121,15 @@ TaskCompletion WindowsOperationService::execute(
         else if (mode == "scan-health") args = {"image", "scan-health", binding.path};
         else if (mode == "scan-health-readonly") args = {"image", "scan-health", binding.path, "--no-write"};
         else args = {"image", "revert-pending", binding.path};
+    } else if (action == "reg-list") {
+        args = {"image", "reg-list", binding.path, request["key"].asString()};
+    } else if (action == "reg-create-key") {
+        args = {"image", "reg-create-key", binding.path, request["key"].asString()};
+    } else if (action == "reg-delete-key") {
+        args = {"image", "reg-delete-key", binding.path, request["key"].asString()};
+    } else if (action == "reg-delete-value") {
+        args = {"image", "reg-delete-value", binding.path,
+                request["key"].asString(), request["name"].asString()};
     } else if (action == "set-registry") {
         args = {"image", "set-registry", binding.path,
                 request["key"].asString(), request["name"].asString(),

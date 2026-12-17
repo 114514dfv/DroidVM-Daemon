@@ -48,7 +48,7 @@ Json::Value project_windows_result(const Json::Value& native) {
     static const std::set<std::string> valid_actions{
         "inspect-source", "plan-disk", "verify-disk",
         "uup-options", "uup-updates", "uup-variants", "uup-build", "uup-servicing-plan", "build-disk",
-        "catalog-search", "catalog-files", "catalog-download", "catalog-install-driver",
+        "catalog-search", "catalog-files", "catalog-download", "catalog-install-driver", "catalog-install-package",
         "inspect-disk", "inspect-bcd", "driver-info", "list-disk-files",
         "add-driver", "remove-driver", "export-driver", "add-root-device", "add-certificate",
         "bcd-set", "bcd-deletevalue", "bcd-default", "bcd-timeout", "bcd-copy", "bcd-add-entry",
@@ -58,6 +58,7 @@ Json::Value project_windows_result(const Json::Value& native) {
         "list-packages", "package-info", "add-package", "remove-package",
         "list-appx", "add-appx", "remove-appx", "optimize-appx", "set-appx-data-file", "set-nonremovable-app",
         "get-system-state", "set-intl", "set-edition", "set-reserved-storage", "component-maintenance",
+        "reg-list", "reg-create-key", "reg-delete-key", "reg-delete-value",
         "set-registry", "set-unattend", "apply-unattend", "reset-specialize",
         "get-default-associations", "import-default-associations", "remove-default-associations",
     };
