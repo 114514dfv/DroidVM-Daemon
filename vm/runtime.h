@@ -236,7 +236,7 @@ private:
     bool launch_qemu(const Json::Value& config, const BootPlan& plan, std::string& failure);
     bool spawn(const std::vector<std::string>& argv, const std::vector<std::pair<std::string, std::string>>& env,
                const std::optional<std::string>& strace_dir, const char* label, std::string& failure,
-               const std::vector<int>& preserve_fds = {});
+               const std::vector<int>& preserve_fds = {}, const std::vector<int>& cpu_affinity = {});
     int send_qmp(const std::string& command);
     void reap_and_cleanup();
     void finish_stopped(int code);

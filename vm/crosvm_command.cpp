@@ -542,7 +542,7 @@ struct Builder {
             }
             guest_pool_options(pre_alloc, item, guest_pool);
         };
-        if (drm2kgsl) pool_args("drm-host-mb", integer(item, "gpu_drm2kgsl_pool_mb", 0));
+        if (drm2kgsl) pool_args("drm-host-mb", integer(item, "gpu_drm2kgsl_pool_mb", 64));
         if (venus) pool_args("venus-host-mb", integer(item, "gpu_venus_pool_mb", 256));
         // The virtio-media pools, from the VPU switch and nothing else: gunyah
         // refuses a virtio-media device without media_host, and no GPU device
@@ -1304,7 +1304,7 @@ struct Builder {
             args.push_back(mthp == "SINGLE" ? "single" : "chunked");
         }
         auto swiotlb = integer(item, "swiotlb_mb", 0);
-        if (protection == "PSEUDO_UNPROTECTED") swiotlb = 0;
+        if (protection != "PROTECTED_PROTECTED" && protection != "PROTECTED_WITHOUT_FIRMWARE") swiotlb = 0;
         if (swiotlb > 0) {
             args.push_back("--swiotlb");
             args.push_back(decimal(swiotlb));
@@ -1351,6 +1351,7 @@ struct Builder {
         auto& env = launch.env;
         process_environment(item, host, env);
         const auto turnip = path_join(data_dir, "usr", "lib", "libvulkan_freedreno.so");
+        const bool non_adreno = xring_o1() || (host.has_kgsl.has_value() && !*host.has_kgsl);
         // applyGfxstreamEnv
         if (has_gpu_device(item)) {
             const auto backend = java_enum(item, "gpu_backend", "NONE", gpu_backends);
@@ -1359,7 +1360,7 @@ struct Builder {
             if (gfxstream || venus) {
                 if (gfxstream) env.emplace_back("GFXSTREAM_DEVICE_LOCAL_MEMORY_TYPE", "1");
                 const auto api = java_enum(item, "gpu_api", "NONE", gpu_apis);
-                if (api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists && !xring_o1())
+                if (api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists && !non_adreno)
                     env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", turnip);
                 launch.udmabuf_limit_mb = integer(item, "gpu_udmabuf_limit_mb", 4096);
             }
@@ -1372,12 +1373,12 @@ struct Builder {
         if (has_gpu_blit_binding(item)) {
             auto provider = java_enum(item, "display_blit_provider", "TURNIP", blit_providers);
             // "TURNIP" is also what a VM with no stored choice reads as, and turnip is Mesa's
-            // Adreno driver: on O1 (Mali) it cannot open the device, so handing it to crosvm as
-            // the blit's ICD buys a failed dlopen instead of a GPU copy. Read it as the SoC's
-            // own Vulkan, which is the rule the render ICD above already follows -- and when
-            // there is no system HAL either, the branch below leaves the variable unset and
-            // crosvm falls back on its own.
-            if (provider == "TURNIP" && xring_o1()) provider = "SYSTEM";
+            // Adreno driver: on non-Adreno GPUs (e.g. Mali on O1 or MediaTek) it cannot open
+            // the device, so handing it to crosvm as the blit's ICD buys a failed dlopen
+            // instead of a GPU copy. Read it as the SoC's own Vulkan, which is the rule the
+            // render ICD above already follows -- and when there is no system HAL either, the
+            // branch below leaves the variable unset and crosvm falls back on its own.
+            if (provider == "TURNIP" && non_adreno) provider = "SYSTEM";
             if (provider == "TURNIP") {
                 if (host.turnip_exists) env.emplace_back("CROSVM_DISPLAY_VULKAN_LIBRARY", turnip);
             } else if (provider == "SYSTEM") {

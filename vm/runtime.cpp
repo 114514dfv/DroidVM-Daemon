@@ -31,6 +31,7 @@
 #include <poll.h>
 #include <random>
 #include <set>
+#include <sched.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -928,7 +929,8 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         run.control_socket_path = control_socket_;
     }
     const auto facts = probe_host({context_.owner, context_.run_dir + "/app-gids", context_.optimize_sdcard(),
-                                   plan.uefi ? (plan.vars.empty() ? edk2_vars() : plan.vars) : std::string()});
+                                   plan.uefi ? (plan.vars.empty() ? edk2_vars() : plan.vars) : std::string(),
+                                   std::string()});
     auto host = facts;
     host.data_dir = context_.data_dir;
     {
@@ -1034,8 +1036,12 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
     return true;
 }
 bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std::string& failure) {
+    HostFacts root_hint;
+    root_hint.data_dir = context_.data_dir;
+    const auto qemu_root = command::data_dir(root_hint);
     auto host = probe_host({context_.owner, context_.run_dir + "/app-gids", context_.optimize_sdcard(),
-                            plan.uefi ? (plan.vars.empty() ? edk2_vars() : plan.vars) : std::string()});
+                            plan.uefi ? (plan.vars.empty() ? edk2_vars() : plan.vars) : std::string(),
+                            plan.uefi ? (plan.firmware.empty() ? qemu_root + "/usr/share/droidvm/edk2-qemu.fd" : plan.firmware) : std::string()});
     host.data_dir = context_.data_dir;
     auto run = qemu_sockets(config, host);
     { std::lock_guard lock(state_mutex_); run.preserve_disk_paths = static_cast<bool>(disk_lease_); }
@@ -1095,6 +1101,7 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
     QemuLaunch command;
     try { command = qemu_command(config, run, plan, host); }
     catch (const std::exception& error) { failure = error.what(); return false; }
+    for (const auto& warning : command.warnings) context_.warn("VM " + id_ + ": " + warning);
     {
         std::lock_guard lock(state_mutex_);
         serials_.clear(); sockets_.clear();
@@ -1104,7 +1111,7 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
         control_socket_ = run.qmp_socket_path;
         vnc_endpoints_ = command.vnc_endpoints;
     }
-    if (!spawn(command.argv, command.env, command.strace_dir, "qemu", failure, command.preserve_fds)) return false;
+    if (!spawn(command.argv, command.env, command.strace_dir, "qemu", failure, command.preserve_fds, command.cpu_affinity)) return false;
     // agent0 is declared before the blocking UART chardev: connect it first so
     // no hvc0 boot output races ahead of the reader.
     auto connect_stream = [&](const char* stream, const std::string& path) {
@@ -1135,7 +1142,7 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
 }
 bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<std::pair<std::string, std::string>>& env,
                       const std::optional<std::string>& strace_dir, const char* label, std::string& failure,
-                      const std::vector<int>& preserve_fds) {
+                      const std::vector<int>& preserve_fds, const std::vector<int>& cpu_affinity) {
     if (context_.private_console && strace_dir) {
         failure = "Tracing is unavailable for a private VM";
         return false;
@@ -1178,6 +1185,20 @@ bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<st
         context_.identities->allocate(id_, identity_, network::SwitchRuntime::Kind::vm);
         identity = std::make_unique<HelperIdentity>(identity_.directory.get(), context_.identities->owner());
         identity->arm(options);
+    }
+    if (!cpu_affinity.empty()) {
+        auto before_exec = std::move(options.before_exec);
+        auto warn = context_.warn;
+        auto vm_id = id_;
+        options.before_exec = [cpu_affinity, warn, vm_id, before_exec = std::move(before_exec)](pid_t pid) {
+            if (before_exec) before_exec(pid);
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            for (const int cpu : cpu_affinity)
+                if (cpu >= 0 && cpu < CPU_SETSIZE) CPU_SET(cpu, &mask);
+            if (sched_setaffinity(pid, sizeof(mask), &mask) != 0)
+                warn("VM " + vm_id + ": sched_setaffinity failed (errno=" + std::to_string(errno) + ")");
+        };
     }
     if (lease) {
         // Child runs this in the parent while exec is gated. Preserve the helper

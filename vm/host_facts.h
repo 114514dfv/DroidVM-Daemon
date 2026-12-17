@@ -12,6 +12,7 @@ struct HostProbe {
     std::string gid_cache; // AppGroups CACHE_PATH, under the daemon's run directory
     bool optimize_sdcard = true; // appConfig KEY_OPTIMIZE_SDCARD
     std::string vars_path; // pflash vars file whose size picks the block size
+    std::string firmware_path; // QEMU firmware path for 64 MiB pflash0 size check
 };
 HostFacts probe_host(const HostProbe& probe);
 // HostSocName.get: SoC property, marketing name from the app's chip table.

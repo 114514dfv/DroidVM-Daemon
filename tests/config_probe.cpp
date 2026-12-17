@@ -153,7 +153,8 @@ int main(int argc, char** argv) {
                         stat(data.c_str(), &owner);
                         host = droidvm::vm::probe_host({owner.st_uid, data + "/run/app-gids",
                             droidvm::config::boolean(test["app_config"], "optimize_sdcard", true),
-                            boot.vars.empty() ? droidvm::vm::edk2_vars() : boot.vars});
+                            boot.vars.empty() ? droidvm::vm::edk2_vars() : boot.vars,
+                            boot.firmware.empty() ? data + "/usr/share/droidvm/edk2-qemu.fd" : boot.firmware});
                     }
                     const auto config = droidvm::config::migrate_vm(value);
                     droidvm::vm::CrosvmLaunch launch;
