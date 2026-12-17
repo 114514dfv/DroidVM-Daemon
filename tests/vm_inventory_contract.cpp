@@ -2252,6 +2252,27 @@ void daemon_bugfix_contracts() {
         check(has_p0 && has_p1, "64 MiB AAVMF pair emits unit=0 readonly and unit=1 writable");
         check(has_ramfb, "present vgabios-ramfb.bin emits -device ramfb");
         check((qemu.cpu_affinity == std::vector<int>{1, 2, 3}), "explicit cpu_affinity overrides auto cluster");
+
+        // #42: virtio-gpu-rutabaga-pci has no disable-legacy/disable-modern properties in QEMU.
+        cfg["screens"]["gpu-0"]["enabled"] = true;
+        cfg["screens"]["gpu-0"]["exporter"] = "VNC";
+        cfg["gpu_backend"] = "GPU_GFXSTREAM";
+        qemu = vm::qemu_command(cfg, {}, boot, host);
+        std::string gpu_dev;
+        for (size_t i = 0; i + 1 < qemu.argv.size(); ++i)
+            if (qemu.argv[i] == "-device" && qemu.argv[i + 1].rfind("virtio-gpu-", 0) == 0) gpu_dev = qemu.argv[i + 1];
+        check(gpu_dev.rfind("virtio-gpu-rutabaga-pci,", 0) == 0
+                && gpu_dev.find("disable-legacy") == std::string::npos
+                && gpu_dev.find("disable-modern") == std::string::npos
+                && gpu_dev.find("blob=on") != std::string::npos,
+            "QEMU virtio-gpu-rutabaga-pci omits unsupported disable-legacy/disable-modern properties");
+        cfg["gpu_backend"] = "GPU_VIRGLRENDERER";
+        qemu = vm::qemu_command(cfg, {}, boot, host);
+        gpu_dev.clear();
+        for (size_t i = 0; i + 1 < qemu.argv.size(); ++i)
+            if (qemu.argv[i] == "-device" && qemu.argv[i + 1].rfind("virtio-gpu-", 0) == 0) gpu_dev = qemu.argv[i + 1];
+        check(gpu_dev.rfind("virtio-gpu-gl-pci,disable-legacy=on,disable-modern=off,", 0) == 0,
+            "QEMU virtio-gpu-gl-pci keeps disable-legacy/disable-modern");
     }
 }
 int main() {
