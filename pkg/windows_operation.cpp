@@ -1498,12 +1498,13 @@ TaskCompletion WindowsOperationService::execute(
 
         if (output_kind == "iso" || output_kind == "wim" || output_kind == "esd") {
             std::vector<std::string> args{
-                "uup", output_kind,
+                "uup", "build",
                 "--cache-dir", cache_dir,
                 "--architecture", request["architecture"].asString(),
                 "--language", request["language"].asString(),
                 "--edition", request["edition"].asString(),
                 "--output", output_path,
+                "--format", output_kind,
                 "--allow-http",
             };
             if (request["catalogBuild"].isString() && !request["catalogBuild"].asString().empty()) {
@@ -1538,8 +1539,9 @@ TaskCompletion WindowsOperationService::execute(
             return TaskCompletion::success(std::move(result));
         }
 
-        const bool needs_convert = (output_kind == "raw" || output_kind == "vhd" || output_kind == "vhdx");
+        const bool needs_convert = (output_kind == "vhd" || output_kind == "vhdx");
         const std::string build_target = needs_convert ? (output_path + ".tmp.qcow2") : output_path;
+        const std::string wintool_fmt = (output_kind == "raw") ? "raw" : "qcow2";
         if (needs_convert) unlink(build_target.c_str());
 
         std::vector<std::string> args{
@@ -1549,6 +1551,7 @@ TaskCompletion WindowsOperationService::execute(
             "--language", request["language"].asString(),
             "--edition", request["edition"].asString(),
             "--output", build_target,
+            "--format", wintool_fmt,
             "--allow-http",
         };
         if (request["catalogBuild"].isString() && !request["catalogBuild"].asString().empty()) {
@@ -1602,9 +1605,9 @@ TaskCompletion WindowsOperationService::execute(
     if (action == "build-disk") {
         const auto output_path = request["outputPath"].asString();
         const auto fmt = request["format"].asString();
-        if (fmt == "wim" || fmt == "esd") {
+        if (fmt == "wim" || fmt == "esd" || fmt == "iso") {
             std::vector<std::string> args{
-                "export",
+                "build",
                 request["sourcePath"].asString(),
                 "--index", std::to_string(request["index"].asUInt()),
                 "--output", output_path,
@@ -2395,16 +2398,16 @@ TaskCompletion WindowsOperationService::execute(
     } else if (action == "remove-default-associations") {
         args = {"image", "remove-default-app-associations", binding.path};
     } else if (action == "disk-fs-write") {
-        args = {"image", "fs-put", binding.path, request["partition"].asString(),
-                request["sourcePath"].asString(), request["path"].asString()};
+        args = {"fs", "put", binding.path, request["partition"].asString(),
+                request["sourcePath"].asString(), request["path"].asString(), "--overwrite"};
     } else if (action == "disk-fs-mkdir") {
-        args = {"image", "fs-mkdir", binding.path, request["partition"].asString(),
-                request["path"].asString()};
+        args = {"fs", "mkdir", binding.path, request["partition"].asString(),
+                request["path"].asString(), "--parents"};
     } else if (action == "disk-fs-delete") {
-        args = {"image", "fs-rm", binding.path, request["partition"].asString(),
-                request["path"].asString()};
+        args = {"fs", "rm", binding.path, request["partition"].asString(),
+                request["path"].asString(), "--recursive"};
     } else if (action == "disk-fs-rename") {
-        args = {"image", "fs-mv", binding.path, request["partition"].asString(),
+        args = {"fs", "mv", binding.path, request["partition"].asString(),
                 request["path"].asString(), request["newPath"].asString()};
     } else {
         return TaskCompletion::failure(ErrorCode::invalid_argument, "Unsupported Windows operation");
