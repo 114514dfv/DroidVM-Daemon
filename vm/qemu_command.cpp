@@ -230,8 +230,11 @@ struct Builder {
             const auto& screen = *find_screen(item, gpu0)->item;
             const auto backend = java_enum(item, "gpu_backend", "NONE", gpu_backends);
             const bool use3d = backend == "GPU_VIRGLRENDERER" || backend == "GPU_GFXSTREAM";
-            std::string arg = backend == "GPU_VIRGLRENDERER" ? "virtio-gpu-gl-pci" : backend == "GPU_GFXSTREAM" ? "virtio-gpu-rutabaga-pci" : "virtio-gpu-pci";
-            arg += std::string(",") + pci + ",xres=" + decimal(integer(screen, "width", 1280)) + ",yres=" + decimal(integer(screen, "height", 720)) + ",edid=on";
+            const bool rutabaga = backend == "GPU_GFXSTREAM";
+            std::string arg = backend == "GPU_VIRGLRENDERER" ? "virtio-gpu-gl-pci" : rutabaga ? "virtio-gpu-rutabaga-pci" : "virtio-gpu-pci";
+            // virtio-gpu-rutabaga-pci is modern-only in QEMU and has no disable-legacy/disable-modern properties.
+            if (!rutabaga) arg += std::string(",") + pci;
+            arg += ",xres=" + decimal(integer(screen, "width", 1280)) + ",yres=" + decimal(integer(screen, "height", 720)) + ",edid=on";
             if (use3d) {
                 arg += ",blob=on";
                 add({"-display", "egl-headless"});
