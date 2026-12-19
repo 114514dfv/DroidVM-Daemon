@@ -234,9 +234,9 @@ inline Json::Value validate_windows_operation(const Json::Value& op) {
         normalized["index"] = op["index"].asUInt();
         const auto fmt = text(op["format"], 16);
         if (fmt != "qcow2" && fmt != "raw" && fmt != "vhd" && fmt != "vhdx"
-            && fmt != "wim" && fmt != "esd") invalid();
+            && fmt != "wim" && fmt != "esd" && fmt != "iso") invalid();
         normalized["format"] = fmt;
-        const bool is_archive = (fmt == "wim" || fmt == "esd");
+        const bool is_archive = (fmt == "wim" || fmt == "esd" || fmt == "iso");
         if (!is_archive || op.isMember("sizeMib")) {
             if (!op["sizeMib"].isUInt() || op["sizeMib"].asUInt() < 8192 || op["sizeMib"].asUInt() > 4194304) invalid();
             normalized["sizeMib"] = op["sizeMib"].asUInt();

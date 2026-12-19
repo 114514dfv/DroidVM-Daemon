@@ -67,7 +67,8 @@ struct ProcessOutcome {
 std::string progress_unit_for(const std::string& phase) {
     if (phase == "apply_windows" || phase == "fetch" || phase == "download" ||
         phase == "transfer" || phase == "resume_transfer" ||
-        phase == "verify_package" || phase == "plan_download") {
+        phase == "verify_package" || phase == "plan_download" ||
+        phase == "write_wim" || phase == "write_esd" || phase == "write_iso") {
         return "bytes";
     }
     if (phase == "verified_files" || phase == "read_manifest" ||
@@ -1558,8 +1559,9 @@ TaskCompletion WindowsOperationService::execute(
             return TaskCompletion::success(std::move(result));
         }
 
-        const bool needs_convert = (output_kind == "raw" || output_kind == "vhd" || output_kind == "vhdx");
+        const bool needs_convert = (output_kind == "vhd" || output_kind == "vhdx");
         const std::string build_target = needs_convert ? (output_path + ".tmp.qcow2") : output_path;
+        const std::string wintool_fmt = (output_kind == "raw") ? "raw" : "qcow2";
         if (needs_convert) unlink(build_target.c_str());
 
         std::vector<std::string> args{
@@ -1569,6 +1571,7 @@ TaskCompletion WindowsOperationService::execute(
             "--language", request["language"].asString(),
             "--edition", request["edition"].asString(),
             "--output", build_target,
+            "--format", wintool_fmt,
             "--allow-http",
         };
         if (request["catalogBuild"].isString() && !request["catalogBuild"].asString().empty()) {
