@@ -1371,8 +1371,13 @@ struct Builder {
             if (gfxstream || venus) {
                 if (gfxstream) env.emplace_back("GFXSTREAM_DEVICE_LOCAL_MEMORY_TYPE", "1");
                 const auto api = java_enum(item, "gpu_api", "NONE", gpu_apis);
-                if (api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists && !non_adreno)
+                const bool use_turnip = api != "VULKAN_SYSTEM" && api != "VULKAN_PANVK" && host.turnip_exists && !non_adreno;
+                if (use_turnip)
                     env.emplace_back("ANDROID_EMU_VK_LOADER_PATH", turnip);
+                else if (gfxstream && api != "VULKAN_PANVK")
+                    // Android system Vulkan HALs (e.g. Mali-G925) reject OpaqueFd image format
+                    // queries used by gfxstream's Android default; AHardwareBuffer is native.
+                    env.emplace_back("GFXSTREAM_EXTERNAL_MEMORY_MODE", "AndroidAHB");
                 launch.udmabuf_limit_mb = integer(item, "gpu_udmabuf_limit_mb", 4096);
             }
         }
