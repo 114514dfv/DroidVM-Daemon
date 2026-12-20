@@ -242,7 +242,25 @@ bool parse_json_object(const std::string& text, Json::Value& out) {
     return false;
 }
 
-void process_stdout_line(const std::string& line, bool stream_progress, TaskControl& control, ProcessOutcome& outcome) {
+struct WintoolProgressState {
+    bool has_cache_summary = false;
+    uint64_t cached_files = 0;
+    uint64_t cached_bytes = 0;
+    uint64_t download_files = 0;
+    uint64_t download_bytes = 0;
+    uint64_t total_files = 0;
+    uint64_t total_bytes = 0;
+    std::string last_phase;
+    std::string last_unit;
+    uint64_t last_completed = 0;
+};
+
+void process_stdout_line(
+    const std::string& line,
+    bool stream_progress,
+    TaskControl& control,
+    ProcessOutcome& outcome,
+    WintoolProgressState& state) {
     if (line.empty() || line.front() != '{') return;
     Json::Value obj;
     if (!parse_json_object(line, obj)) return;
@@ -258,12 +276,56 @@ void process_stdout_line(const std::string& line, bool stream_progress, TaskCont
         if (obj["failed_phase"].isString()) outcome.worker_failed_phase = obj["failed_phase"].asString();
         return;
     }
+    if (obj["cached_files"].isUInt64()) {
+        state.has_cache_summary = true;
+        state.cached_files = obj["cached_files"].asUInt64();
+        if (obj["cached_bytes"].isUInt64()) state.cached_bytes = obj["cached_bytes"].asUInt64();
+        if (obj["download_files"].isUInt64()) state.download_files = obj["download_files"].asUInt64();
+        if (obj["download_bytes"].isUInt64()) state.download_bytes = obj["download_bytes"].asUInt64();
+        if (obj["total_files"].isUInt64()) state.total_files = obj["total_files"].asUInt64();
+        if (obj["total_bytes"].isUInt64()) state.total_bytes = obj["total_bytes"].asUInt64();
+    }
     if (stream_progress) {
         TaskProgress progress;
         progress.phase = phase;
-        progress.unit = progress_unit_for(phase);
+        progress.unit = (phase == "resolve" && obj["file"].isString())
+            ? std::string("bytes")
+            : progress_unit_for(phase);
         if (obj["done"].isUInt64()) progress.completed = obj["done"].asUInt64();
         if (obj["total"].isUInt64() && obj["total"].asUInt64() > 0) progress.total = obj["total"].asUInt64();
+        if (progress.total && progress.completed > *progress.total) {
+            progress.completed = *progress.total;
+        }
+        if (state.last_phase == progress.phase && state.last_unit == progress.unit &&
+            progress.completed < state.last_completed) {
+            progress.completed = state.last_completed;
+            if (progress.total && *progress.total < progress.completed) {
+                progress.total = progress.completed;
+            }
+        }
+        Json::Value details(Json::objectValue);
+        if (obj["file"].isString() && !obj["file"].asString().empty()) {
+            details["file"] = obj["file"].asString().substr(0, 256);
+        }
+        if (obj["file_done"].isUInt64()) details["file_done"] = std::to_string(obj["file_done"].asUInt64());
+        if (obj["file_total"].isUInt64()) details["file_total"] = std::to_string(obj["file_total"].asUInt64());
+        if (obj["file_index"].isUInt64()) details["file_index"] = std::to_string(obj["file_index"].asUInt64());
+        if (obj["file_count"].isUInt64()) details["file_count"] = std::to_string(obj["file_count"].asUInt64());
+        if (obj["speed_bps"].isUInt64()) details["speed_bps"] = std::to_string(obj["speed_bps"].asUInt64());
+        if (state.has_cache_summary) {
+            details["cached_files"] = std::to_string(state.cached_files);
+            details["cached_bytes"] = std::to_string(state.cached_bytes);
+            details["download_files"] = std::to_string(state.download_files);
+            details["download_bytes"] = std::to_string(state.download_bytes);
+            details["total_files"] = std::to_string(state.total_files);
+            details["total_bytes"] = std::to_string(state.total_bytes);
+        }
+        if (!details.empty()) {
+            progress.details = std::move(details);
+        }
+        state.last_phase = progress.phase;
+        state.last_unit = progress.unit;
+        state.last_completed = progress.completed;
         control.progress(std::move(progress));
     }
 }
@@ -303,6 +365,7 @@ ProcessOutcome run_wintool(
     if (err_fd.get() >= 0) fcntl(err_fd.get(), F_SETFL, O_NONBLOCK);
 
     ProcessOutcome outcome;
+    WintoolProgressState progress_state;
     std::string line_buf;
     bool term_sent = false;
     int term_ticks = 0;
@@ -326,7 +389,7 @@ ProcessOutcome run_wintool(
                         auto line = line_buf.substr(0, nl);
                         if (!line.empty() && line.back() == '\r') line.pop_back();
                         line_buf.erase(0, nl + 1);
-                        process_stdout_line(line, stream_progress, control, outcome);
+                        process_stdout_line(line, stream_progress, control, outcome, progress_state);
                     }
                 } else if (outcome.stderr_text.size() < max_stderr) {
                     const size_t keep = std::min<size_t>(static_cast<size_t>(n), max_stderr - outcome.stderr_text.size());
@@ -383,7 +446,7 @@ ProcessOutcome run_wintool(
 
     if (!line_buf.empty()) {
         if (line_buf.back() == '\r') line_buf.pop_back();
-        process_stdout_line(line_buf, stream_progress, control, outcome);
+        process_stdout_line(line_buf, stream_progress, control, outcome, progress_state);
     }
     return outcome;
 }
