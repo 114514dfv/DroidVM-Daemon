@@ -237,9 +237,14 @@ Json::Value migrate_vm(Json::Value item) {
 Json::Value vm_streams(const Json::Value& config) {
     Json::Value result(Json::arrayValue);
     for (const char* name : {"stdout", "stderr", "stdio"}) result.append(name);
-    if (java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "QEMU") {
+    const auto backend = java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"});
+    if (backend == "QEMU") {
         result.append("uart");
         if (boolean(config, "agent_mode", false)) result.append("agent");
+        return result;
+    }
+    if (backend == "AVF") {
+        result.append("uart");
         return result;
     }
     // One text console per app-console serial port, as CrosvmBackendInstance.
