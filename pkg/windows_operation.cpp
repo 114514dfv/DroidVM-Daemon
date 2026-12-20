@@ -3,6 +3,7 @@
 #include "windows_disk_fs.h"
 #include "windows_driver_archive.h"
 #include "common/fd.h"
+#include "common/identity.h"
 #include "common/process.h"
 #include "common/wire.h"
 #include "services/configuration.h"
@@ -513,6 +514,94 @@ DiskBinding bind_registered_disk(
         binding.lease = files->acquire({{resolved, writable}});
     }
     return binding;
+}
+
+std::optional<std::string> register_built_disk(
+    ConfigurationService* configuration,
+    const CallContext& caller,
+    const std::string& output_path,
+    const std::function<void(const char*, const std::string&)>& log) {
+    if (!configuration || !configuration->disks() || output_path.empty()) {
+        return std::nullopt;
+    }
+
+    // Resolve symlink aliases (e.g. /sdcard -> /storage/emulated/0) when present.
+    std::string canonical = output_path;
+    if (char* resolved = realpath(output_path.c_str(), nullptr)) {
+        canonical = resolved;
+        std::free(resolved);
+    }
+
+    std::filesystem::path p = std::filesystem::path(canonical).lexically_normal();
+    const std::string folder = p.parent_path().string();
+    const std::string name = p.filename().string();
+    if (folder.empty() || folder.front() != '/' || name.empty() || name == "." || name == "..") {
+        if (log) log("WARN", "WindowsOperation: cannot auto-register invalid disk path: " + canonical);
+        return std::nullopt;
+    }
+
+    struct stat target_stat{};
+    const bool have_target_stat =
+        (stat(canonical.c_str(), &target_stat) == 0 && S_ISREG(target_stat.st_mode));
+    const CallContext effective_caller =
+        (caller.authenticated && caller.administrator && !caller.principal.empty())
+            ? caller
+            : CallContext{"windows-operation", true, true, true};
+
+    constexpr int max_attempts = 5;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        try {
+            const auto snapshot = configuration->snapshot(effective_caller);
+            if (!snapshot.vms || !snapshot.disks) return std::nullopt;
+
+            const auto& existing = snapshot.disks->document["disks"];
+            if (existing.isArray()) {
+                for (const auto& row : existing) {
+                    if (!row.isObject()) continue;
+                    const auto existing_path = config::disk_path(row);
+                    bool same = (existing_path == canonical || existing_path == output_path);
+                    if (!same && have_target_stat && !existing_path.empty() && existing_path.front() == '/') {
+                        struct stat st{};
+                        if (stat(existing_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+                            st.st_dev == target_stat.st_dev && st.st_ino == target_stat.st_ino) {
+                            same = true;
+                        }
+                    }
+                    if (same && row["id"].isString() && !row["id"].asString().empty()) {
+                        return row["id"].asString();
+                    }
+                }
+            }
+
+            Json::Value next_disks = snapshot.disks->document;
+            if (!next_disks.isObject()) next_disks = Json::Value(Json::objectValue);
+            if (!next_disks["disks"].isArray()) next_disks["disks"] = Json::Value(Json::arrayValue);
+
+            const std::string disk_id = random_id(true);
+            Json::Value row(Json::objectValue);
+            row["id"] = disk_id;
+            row["folder"] = folder;
+            row["name"] = name;
+            next_disks["disks"].append(std::move(row));
+
+            configuration->replace_vm_disks(
+                effective_caller,
+                snapshot.vms->revision,
+                snapshot.disks->revision,
+                snapshot.vms->document,
+                std::move(next_disks));
+            return disk_id;
+        } catch (const ServiceError& e) {
+            if (e.code() == ErrorCode::conflict && attempt + 1 < max_attempts) continue;
+            if (log) log("WARN", "WindowsOperation: failed to auto-register disk " + canonical + ": " + e.what());
+            return std::nullopt;
+        } catch (const std::exception& e) {
+            if (log) log("WARN", "WindowsOperation: failed to auto-register disk " + canonical + ": " + e.what());
+            return std::nullopt;
+        }
+    }
+    if (log) log("WARN", "WindowsOperation: gave up auto-registering disk after conflicts: " + canonical);
+    return std::nullopt;
 }
 
 std::string as_string(const Json::Value& v) {
@@ -1618,6 +1707,11 @@ TaskCompletion WindowsOperationService::execute(
             Json::Value result(Json::objectValue);
             result["action"] = action;
             result["outputPath"] = output_path;
+            if (output_kind == "iso") {
+                if (auto disk_id = register_built_disk(context_.configuration, caller, output_path, context_.log)) {
+                    result["diskId"] = *disk_id;
+                }
+            }
             result["message"] = "Windows " + output_kind + " image created from UUP";
             return TaskCompletion::success(std::move(result));
         }
@@ -1681,6 +1775,9 @@ TaskCompletion WindowsOperationService::execute(
         Json::Value result(Json::objectValue);
         result["action"] = action;
         result["outputPath"] = output_path;
+        if (auto disk_id = register_built_disk(context_.configuration, caller, output_path, context_.log)) {
+            result["diskId"] = *disk_id;
+        }
         result["message"] = "Windows disk image created from UUP";
         return TaskCompletion::success(std::move(result));
     }
@@ -1714,6 +1811,11 @@ TaskCompletion WindowsOperationService::execute(
             Json::Value result(Json::objectValue);
             result["action"] = action;
             result["outputPath"] = output_path;
+            if (fmt == "iso") {
+                if (auto disk_id = register_built_disk(context_.configuration, caller, output_path, context_.log)) {
+                    result["diskId"] = *disk_id;
+                }
+            }
             result["message"] = "Windows " + fmt + " image exported";
             return TaskCompletion::success(std::move(result));
         }
@@ -1761,6 +1863,9 @@ TaskCompletion WindowsOperationService::execute(
         Json::Value result(Json::objectValue);
         result["action"] = action;
         result["outputPath"] = output_path;
+        if (auto disk_id = register_built_disk(context_.configuration, caller, output_path, context_.log)) {
+            result["diskId"] = *disk_id;
+        }
         result["message"] = "Windows disk image created";
         return TaskCompletion::success(std::move(result));
     }
