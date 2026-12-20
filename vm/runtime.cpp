@@ -559,7 +559,7 @@ bool VmRuntime::start_locked(bool relaunch, bool clear_logs) {
                     context_.hugepages.has("system_reserve_mb") && context_.hugepages.has("refill_stat") &&
                     context_.hugepages.has("pool_avail") && context_.pool))
                     throw std::runtime_error("Automatic memory requires a resizable hugepage module with reserve and acquire status controls");
-                if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) != "CROSVM")
+                if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) != "CROSVM")
                     throw std::runtime_error("Automatic memory is supported only by the Gunyah crosvm backend");
             } else {
                 const auto mb = std::max<int64_t>(config::integer(config, "memory_mb", 512), 64) + boot_guest_prealloc_mb(config);
@@ -600,17 +600,27 @@ bool VmRuntime::setup_taps() {
                 std::lock_guard lock(state_mutex_);
                 config_["networks"][i]["tap_name"] = tap;
             }
-            context_.attach_nic(network, nic, tap);
+            auto attach_nic_cfg = nic;
+            attach_nic_cfg["_vmm"] = config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"});
+            context_.attach_nic(network, attach_nic_cfg, tap);
+            if (context_.nic_transport) {
+                if (auto transport = context_.nic_transport(network, tap)) {
+                    std::lock_guard lock(state_mutex_);
+                    nic_transports_[tap] = std::move(*transport);
+                }
+            }
             created.emplace_back(network, nic, tap);
         }
     } catch (const std::exception& error) {
         if (auto* stdio = log("stdio")) stdio->append(std::string("network setup failed: ") + error.what() + "\n");
+        { std::lock_guard lock(state_mutex_); nic_transports_.clear(); }
         for (const auto& [network, nic, tap] : created) try { context_.detach_nic(network, nic, tap); } catch (const std::exception&) {}
         return false;
     }
     return true;
 }
 void VmRuntime::cleanup_taps() {
+    { std::lock_guard lock(state_mutex_); nic_transports_.clear(); }
     if (!context_.detach_nic) return;
     const auto config = this->config();
     const auto& nets = config::member(config, "networks");
@@ -643,7 +653,7 @@ void VmRuntime::run() {
         std::optional<std::string> entry;
         Json::Value config;
         { std::lock_guard lock(state_mutex_); entry = boot_entry_; boot_entry_.reset(); config = config_; }
-        plan = resolve_boot(config, entry, {context_.lbx, context_.cache_dir + "/boot"});
+        plan = resolve_boot(config, entry, {context_.lbx, context_.cache_dir + "/boot", context_.data_dir});
         std::lock_guard lock(state_mutex_);
         config_["boot"] = config["boot"]; // BootConfig's accessors create what they read
     } catch (const std::exception& error) {
@@ -724,7 +734,7 @@ void VmRuntime::run() {
     try {
         bool panel_owned = false;
         { std::lock_guard lock(state_mutex_); panel_owned = static_cast<bool>(android_display_); }
-        if (!panel_owned && config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) != "QEMU" && crosvm_kms_screen(config)) {
+        if (!panel_owned && config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"}) == "CROSVM" && crosvm_kms_screen(config)) {
             if (!context_.android_display) throw std::runtime_error("Android display takeover is not available in this daemon");
             auto lease = context_.android_display->acquire(id_, config::string(config, "name"));
             std::lock_guard lock(state_mutex_);
@@ -811,9 +821,18 @@ void VmRuntime::run() {
 }
 bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::string& failure) {
     mkdir(context_.run_dir.c_str(), 0700);
-    if (config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU"}) == "QEMU") return launch_qemu(config, plan, failure);
+    const auto backend = config::java_enum(config, "backend", "CROSVM", {"CROSVM", "QEMU", "AVF"});
+    if (backend == "QEMU") return launch_qemu(config, plan, failure);
+    if (backend == "AVF") {
+        failure = "AVF VMs are managed by the Android AVF controller";
+        return false;
+    }
     CrosvmRun run;
-    { std::lock_guard lock(state_mutex_); run.preserve_disk_paths = static_cast<bool>(disk_lease_); }
+    {
+        std::lock_guard lock(state_mutex_);
+        run.preserve_disk_paths = static_cast<bool>(disk_lease_);
+        run.nic_transports = nic_transports_;
+    }
     std::vector<Fd> disk_io;
     if (run.preserve_disk_paths) {
         std::shared_ptr<config::DiskFileLeases::Lease> lease;
@@ -928,9 +947,12 @@ bool VmRuntime::launch(const Json::Value& config, const BootPlan& plan, std::str
         unlink(control_socket_->c_str());
         run.control_socket_path = control_socket_;
     }
-    const auto facts = probe_host({context_.owner, context_.run_dir + "/app-gids", context_.optimize_sdcard(),
-                                   plan.uefi ? (plan.vars.empty() ? edk2_vars() : plan.vars) : std::string(),
-                                   std::string()});
+    HostFacts crosvm_root_hint;
+    crosvm_root_hint.data_dir = context_.data_dir;
+    const auto crosvm_root = command::data_dir(crosvm_root_hint);
+    const auto facts = probe_host({context_.owner, context_.run_dir + "/app-gids", geteuid() == 0 && context_.optimize_sdcard(),
+                                   plan.uefi ? (plan.vars.empty() ? crosvm_root + "/usr/share/droidvm/edk2-gunyah.vars.fd" : plan.vars) : std::string(),
+                                   std::string(), context_.data_dir});
     auto host = facts;
     host.data_dir = context_.data_dir;
     {
@@ -1039,12 +1061,23 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
     HostFacts root_hint;
     root_hint.data_dir = context_.data_dir;
     const auto qemu_root = command::data_dir(root_hint);
-    auto host = probe_host({context_.owner, context_.run_dir + "/app-gids", context_.optimize_sdcard(),
-                            plan.uefi ? (plan.vars.empty() ? edk2_vars() : plan.vars) : std::string(),
-                            plan.uefi ? (plan.firmware.empty() ? qemu_root + "/usr/share/droidvm/edk2-qemu.fd" : plan.firmware) : std::string()});
+    auto host = probe_host({context_.owner, context_.run_dir + "/app-gids", geteuid() == 0 && context_.optimize_sdcard(),
+                            plan.uefi ? (plan.vars.empty() ? qemu_root + "/usr/share/droidvm/edk2-gunyah.vars.fd" : plan.vars) : std::string(),
+                            plan.uefi ? (plan.firmware.empty() ? qemu_root + "/usr/share/droidvm/edk2-qemu.fd" : plan.firmware) : std::string(),
+                            context_.data_dir});
     host.data_dir = context_.data_dir;
     auto run = qemu_sockets(config, host);
-    { std::lock_guard lock(state_mutex_); run.preserve_disk_paths = static_cast<bool>(disk_lease_); }
+    if (geteuid() != 0) {
+        const auto prefix = "@droidvm-qemu-" + id_;
+        run.qmp_socket_path = prefix + "-qmp";
+        run.uart_socket_path = prefix + "-uart";
+        if (run.agent_socket_path) run.agent_socket_path = prefix + "-agent";
+    }
+    {
+        std::lock_guard lock(state_mutex_);
+        run.preserve_disk_paths = static_cast<bool>(disk_lease_);
+        run.nic_transports = nic_transports_;
+    }
     run.file_length = [](const std::string& path) -> int64_t { struct stat info{}; return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) ? info.st_size : 0; };
     std::vector<Fd> disk_io; // Own through exec; QEMU then owns its inherited copies.
     if (run.preserve_disk_paths) {
@@ -1106,7 +1139,12 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
         std::lock_guard lock(state_mutex_);
         serials_.clear(); sockets_.clear();
         for (const auto& path : {run.qmp_socket_path, run.uart_socket_path, run.agent_socket_path})
-            if (path) { unlink(path->c_str()); sockets_.push_back(*path); }
+            if (path) {
+                if (path->empty() || (*path)[0] != '@') {
+                    unlink(path->c_str());
+                    sockets_.push_back(*path);
+                }
+            }
         qemu_ = true;
         control_socket_ = run.qmp_socket_path;
         vnc_endpoints_ = command.vnc_endpoints;
@@ -1119,9 +1157,17 @@ bool VmRuntime::launch_qemu(const Json::Value& config, const BootPlan& plan, std
             Fd socket_fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
             sockaddr_un address{};
             address.sun_family = AF_UNIX;
-            if (socket_fd.get() >= 0 && path.size() < sizeof(address.sun_path)) {
-                std::copy(path.begin(), path.end(), address.sun_path);
-                if (connect(socket_fd.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
+            if (socket_fd.get() >= 0 && !path.empty() && path.size() < sizeof(address.sun_path)) {
+                socklen_t address_len = 0;
+                if (path[0] == '@') {
+                    address.sun_path[0] = '\0';
+                    std::copy(path.begin() + 1, path.end(), address.sun_path + 1);
+                    address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size());
+                } else {
+                    std::copy(path.begin(), path.end(), address.sun_path);
+                    address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+                }
+                if (connect(socket_fd.get(), reinterpret_cast<sockaddr*>(&address), address_len) == 0) {
                     Fd writer(fcntl(socket_fd.get(), F_DUPFD_CLOEXEC, 0));
                     std::lock_guard lock(state_mutex_);
                     serials_.push_back({stream, std::move(socket_fd), std::move(writer), Fd(), Fd()});
@@ -1174,7 +1220,18 @@ bool VmRuntime::spawn(const std::vector<std::string>& argv, const std::vector<st
         context_.info("Executing: " + line);
     }
     options.environment = merged_environment(env);
-    options.limits = {{RLIMIT_NOFILE, 65536, 65536}, {RLIMIT_MEMLOCK, RLIM_INFINITY, RLIM_INFINITY}};
+    if (geteuid() == 0) {
+        options.limits = {{RLIMIT_NOFILE, 65536, 65536}, {RLIMIT_MEMLOCK, RLIM_INFINITY, RLIM_INFINITY}};
+    } else {
+        auto add_clamped = [&](int resource, rlim_t want) {
+            struct rlimit current{};
+            if (getrlimit(resource, &current) != 0) return;
+            const rlim_t target = current.rlim_max == RLIM_INFINITY ? want : std::min(want, current.rlim_max);
+            if (target > current.rlim_cur) options.limits.push_back({resource, target, current.rlim_max});
+        };
+        add_clamped(RLIMIT_NOFILE, 65536);
+        add_clamped(RLIMIT_MEMLOCK, RLIM_INFINITY);
+    }
     if (context_.private_console) options.limits.push_back({RLIMIT_CORE, 0, 0});
     {
         std::lock_guard lock(state_mutex_);
@@ -1322,8 +1379,16 @@ int VmRuntime::send_qmp(const std::string& command) {
     Fd socket_fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
-    if (socket_fd.get() < 0 || path->size() >= sizeof(address.sun_path)) return -1;
-    std::copy(path->begin(), path->end(), address.sun_path);
+    if (socket_fd.get() < 0 || path->empty() || path->size() >= sizeof(address.sun_path)) return -1;
+    socklen_t address_len = 0;
+    if ((*path)[0] == '@') {
+        address.sun_path[0] = '\0';
+        std::copy(path->begin() + 1, path->end(), address.sun_path + 1);
+        address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path->size());
+    } else {
+        std::copy(path->begin(), path->end(), address.sun_path);
+        address_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path->size() + 1);
+    }
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     auto ready = [&](short events) {
         for (;;) {
@@ -1335,7 +1400,7 @@ int VmRuntime::send_qmp(const std::string& command) {
             return result > 0 && (fd.revents & (events | POLLERR | POLLHUP));
         }
     };
-    if (connect(socket_fd.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    if (connect(socket_fd.get(), reinterpret_cast<sockaddr*>(&address), address_len) != 0) {
         if (errno != EINPROGRESS || !ready(POLLOUT)) return -1;
         int error = 0; socklen_t length = sizeof(error);
         if (getsockopt(socket_fd.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error) return -1;

@@ -79,6 +79,7 @@ struct RuntimeContext {
     std::function<Json::Value()> app_config = [] { return Json::Value(Json::objectValue); }; // ServerContext.appConfig
     // NetworkInstance.attachNic/detachNic; attach throws with the legacy text.
     std::function<void(const std::string& network, const Json::Value& nic, const std::string& tap)> attach_nic, detach_nic;
+    std::function<std::optional<NicTransport>(const std::string& network, const std::string& tap)> nic_transport;
     std::function<void(const std::string&)> warn = [](const std::string&) {}; // daemon log
     std::function<void(const std::string&)> info = [](const std::string&) {};
     // KeyboardGrabManager.onVmState on every transition; onGuestStatus for keyboard status records.
@@ -215,6 +216,7 @@ private:
     bool qemu_ = false; // control_socket_ is a QMP socket
     std::vector<VncEndpoint> vnc_endpoints_; // Actual launch output; state_mutex_.
     std::vector<WebrtcEndpoint> webrtc_endpoints_; // Actual launch output; state_mutex_.
+    std::map<std::string, NicTransport> nic_transports_; // tap_name -> userspace socket attachment; state_mutex_.
     std::vector<std::string> sockets_; // QEMU chardev sockets removed at cleanup
     std::vector<Serial> serials_;
     std::vector<std::string> acm_owners_; // ResolvedSerial.acmDevPath holders
