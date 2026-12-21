@@ -443,6 +443,64 @@ int main() {
         assert(uup_norm["installBuiltinDrivers"].asBool());
     }
 
+    // 5b. optimize_sdcard path translation (/storage/emulated/ and /sdcard/ -> /data/media/)
+    {
+        const auto arg_log = tmp / "opt_sdcard_args.log";
+        const auto opt_mock = tmp / "mock_opt_wintool.sh";
+        {
+            std::ofstream out(opt_mock);
+#ifdef __ANDROID__
+            out << "#!/system/bin/sh\n";
+#else
+            out << "#!/bin/sh\n";
+#endif
+            out << "printf '%s\\n' \"$*\" >> \"" << arg_log.string() << "\"\n"
+                << "if [ \"$1\" = \"inspect\" ]; then\n"
+                << "  printf '{\"source\":\"iso\",\"member\":\"sources/install.wim\",\"compression\":\"LZX\",\"bytes\":1024,\"images\":[]}\\n'\n"
+                << "  exit 0\n"
+                << "fi\n"
+                << "if [ \"$1\" = \"bcd\" ] && [ \"$2\" = \"enum\" ]; then\n"
+                << "  printf '{\"objects\":[]}\\n'\n"
+                << "  exit 0\n"
+                << "fi\n"
+                << "exit 2\n";
+        }
+        chmod(opt_mock.c_str(), 0755);
+
+        pkg::WindowsOperationContext opt_ctx;
+        opt_ctx.tool_path = opt_mock.string();
+        opt_ctx.optimize_sdcard = [] { return true; };
+        pkg::WindowsOperationService opt_svc(opt_ctx);
+
+        {
+            Json::Value req(Json::objectValue);
+            req["action"] = "inspect-source";
+            req["sourcePath"] = "/storage/emulated/0/Download/win11.iso";
+            const auto ref = tasks.submit(admin, {"windows_operation", "windows:inspect-source", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return opt_svc.execute(admin, req, ctl); });
+            const auto view = wait_done(tasks, admin, ref);
+            assert(view.state == TaskState::succeeded);
+        }
+        {
+            Json::Value req(Json::objectValue);
+            req["action"] = "inspect-bcd";
+            req["bcdPath"] = "/sdcard/DroidVM/BCD";
+            const auto ref = tasks.submit(admin, {"windows_operation", "windows:inspect-bcd", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return opt_svc.execute(admin, req, ctl); });
+            const auto view = wait_done(tasks, admin, ref);
+            assert(view.state == TaskState::succeeded);
+            // User-facing result must keep the logical path, not /data/media/.
+            assert(view.result["bcdPath"].asString() == "/sdcard/DroidVM/BCD");
+        }
+
+        std::ifstream in(arg_log);
+        std::string line1, line2;
+        assert(std::getline(in, line1));
+        assert(std::getline(in, line2));
+        assert(line1 == "inspect /data/media/0/Download/win11.iso");
+        assert(line2 == "bcd enum /data/media/0/DroidVM/BCD");
+    }
+
     // 6. Optional live smoke test with real wintool binary (WINTOOL_LIVE_BIN)
     if (const char* live_bin = std::getenv("WINTOOL_LIVE_BIN"); live_bin && *live_bin) {
         pkg::WindowsOperationContext live_ctx;

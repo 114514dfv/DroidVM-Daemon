@@ -158,6 +158,14 @@ public:
                     std::filesystem::path backing_path(backing_raw);
                     if (backing_path.is_relative()) {
                         backing_path = std::filesystem::path(path).parent_path() / backing_path;
+                    } else if (path.starts_with("/data/media/")) {
+                        constexpr std::string_view emulated = "/storage/emulated/";
+                        constexpr std::string_view sdcard = "/sdcard/";
+                        if (backing_raw.starts_with(emulated)) {
+                            backing_path = "/data/media/" + backing_raw.substr(emulated.size());
+                        } else if (backing_raw.starts_with(sdcard)) {
+                            backing_path = "/data/media/0/" + backing_raw.substr(sdcard.size());
+                        }
                     }
                     backing_ = std::make_unique<VirtualDisk>(backing_path.lexically_normal().string(), depth + 1);
                 }
