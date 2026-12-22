@@ -24,11 +24,24 @@ def case(gpu, fb, rotate, battery):
 
 def main(probe):
     modes = list(itertools.product([False, True], repeat=4))
+    cases = [case(*mode) for mode in modes]
+    limits = [None, 0, 1, 1048576, 1048577]
+    for mb in limits:
+        request = case(True, False, False, False)
+        request["config"]["gpu_vram_mb"] = mb
+        cases.append(request)
+    for hv, key in [("KVM", "has_kvm"), ("GENIEZONE", "has_gzvm"), ("GUNYAH", "has_gunyah")]:
+        for enabled in [False, True]:
+            request = case(True, False, not enabled, False)
+            request["config"].update(hypervisor=hv, gpu_boot_bar=enabled)
+            request["host"].update(has_gunyah=False)
+            request["host"][key] = True
+            cases.append(request)
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "cases.json"
-        path.write_text(json.dumps([case(*mode) for mode in modes]))
+        path.write_text(json.dumps(cases))
         results = json.loads(subprocess.check_output([probe, str(path)]))
-    assert len(results) == len(modes)
+    assert len(results) == len(cases)
     for (gpu, fb, rotate, battery), row in zip(modes, results):
         args = row["argv"]
         assert args.count("--battery") == int(battery), row
@@ -37,7 +50,16 @@ def main(probe):
         assert args.count("--simplefb") == int(fb or (gpu and rotate)), row
         assert any("gpu-boot-bar=true" in arg for arg in args) == (gpu and rotate), row
         assert any("vram-mb=3072" in arg for arg in args) == gpu, row
-    print(f"Passed {len(modes)} guest device configurations")
+    for mb, row in zip(limits, results[len(modes):]):
+        if mb in (0, 1048577):
+            assert row["status"] == "error" and "invalid gpu_vram_mb" in row["message"], row
+        else:
+            assert any("vram-mb=" in arg for arg in row["argv"]) == (mb is not None), row
+    for request, row in zip(cases[-6:], results[-6:]):
+        config = request["config"]
+        expected = config["hypervisor"] == "GUNYAH" and config["gpu_boot_bar"]
+        assert "argv" in row and ("gpu-boot-bar=true" in str(row["argv"])) == expected, row
+    print(f"Passed {len(cases)} guest device configurations")
 
 
 if __name__ == "__main__":

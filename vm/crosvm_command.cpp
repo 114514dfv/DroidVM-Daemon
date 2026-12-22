@@ -710,7 +710,7 @@ struct Builder {
                 if (api == "EGL") arg += ",egl=true";
                 else if (api == "OPENGLES" || api == "ANGLE") arg += ",gles=true";
             }
-            if (item.isMember("gpu_vram_mb")) {
+            if (item.isMember("gpu_vram_mb") && !item["gpu_vram_mb"].isNull()) {
                 const auto mb = integer(item, "gpu_vram_mb", 0);
                 if (mb < 1 || mb > 1048576) throw std::invalid_argument("invalid gpu_vram_mb");
                 arg += ",vram-mb=" + decimal(mb);
