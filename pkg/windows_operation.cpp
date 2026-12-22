@@ -487,6 +487,33 @@ std::string optimized_sdcard_path(const std::string& path, bool optimize) {
     return path;
 }
 
+// wintool never creates the output folder, and the App's default one is missing on a new phone.
+// Go through the logical path so that shared storage assigns the owner and label.
+std::optional<TaskCompletion> prepare_output_folder(const std::string& output_path) {
+    const auto folder = std::filesystem::path(output_path).parent_path();
+    if (folder.empty()) return std::nullopt;
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    if (!ec) return std::nullopt;
+    return TaskCompletion::failure(ErrorCode::unavailable,
+        "Failed to create output folder " + folder.string() + ": " + ec.message());
+}
+
+// Images written straight to /data/media are root-owned 0600. The media provider serves the same
+// file as /storage/emulated and is not root, so nobody could open it there, not even the daemon.
+void publish_output(const std::string& io_path, const std::function<void(const char*, const std::string&)>& log) {
+    if (!io_path.starts_with("/data/media/")) return;
+    const auto folder = std::filesystem::path(io_path).parent_path();
+    struct stat owner{}, identity{};
+    Fd file(open(io_path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (file.get() < 0 || fstat(file.get(), &identity) != 0 || !S_ISREG(identity.st_mode)
+            || stat(folder.c_str(), &owner) != 0
+            || fchown(file.get(), owner.st_uid, owner.st_gid) != 0 || fchmod(file.get(), 0660) != 0) {
+        const std::string reason = std::strerror(errno);
+        if (log) log("WARN", "WindowsOperation: cannot share " + io_path + " with the media provider: " + reason);
+    }
+}
+
 struct DiskBinding {
     std::string path;
     ConfigurationService::DiskReservation reservation;
@@ -1745,6 +1772,26 @@ TaskCompletion WindowsOperationService::execute(
             }
         }
 
+        // The VM firmware advertises S0 low power idle, which makes Windows a Modern Standby
+        // system. NDIS then powers an idle NetKVM adapter down even with the screen on, and
+        // nothing can wake it: the driver has no wake patterns and the VM has no PCIe PME on
+        // ARM. Turn off only that state; hibernation and fast startup stay available.
+        const bool has_netkvm = std::any_of(selected.begin(), selected.end(), [](const BuiltinDriverEntry& d) {
+            return contains_ci(d.id, "netkvm") || contains_ci(d.inf, "netkvm");
+        });
+        if (has_netkvm) {
+            const auto out = run_wintool(
+                tool,
+                {"image", "set-registry", disk_path,
+                 "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power",
+                 "PlatformAoAcOverride", "REG_DWORD", "0"},
+                false, control, *stopping_);
+            if (out.cancelled) return TaskCompletion::cancelled();
+            if (out.exit_code != 0) {
+                return TaskCompletion::failure(map_error_code(out), trim_error(out, "Failed to configure PlatformAoAcOverride"));
+            }
+        }
+
         if (enable_test_signing && pack.test_signing && !skip_bcd) {
             const auto out = run_wintool(
                 tool, {"bcd", "set", disk_path, "{default}", "testsigning", "on"},
@@ -2060,6 +2107,7 @@ TaskCompletion WindowsOperationService::execute(
         if (ec) {
             return TaskCompletion::failure(ErrorCode::unavailable, "Failed to create UUP cache directory: " + ec.message());
         }
+        if (auto folder_err = prepare_output_folder(output_path)) return std::move(*folder_err);
 
         if (output_kind == "iso" || output_kind == "wim" || output_kind == "esd") {
             std::vector<std::string> args{
@@ -2097,6 +2145,7 @@ TaskCompletion WindowsOperationService::execute(
                 }
                 return TaskCompletion::failure(map_error_code(outcome), err);
             }
+            publish_output(io_output_path, context_.log);
             Json::Value result(Json::objectValue);
             result["action"] = action;
             result["outputPath"] = output_path;
@@ -2165,6 +2214,7 @@ TaskCompletion WindowsOperationService::execute(
             unlink(build_target.c_str());
             if (conv_err.has_value()) return std::move(*conv_err);
         }
+        publish_output(io_output_path, context_.log);
         Json::Value result(Json::objectValue);
         result["action"] = action;
         result["outputPath"] = output_path;
@@ -2180,6 +2230,7 @@ TaskCompletion WindowsOperationService::execute(
         const auto io_output_path = opt_path(output_path);
         const auto io_source_path = opt_path(request["sourcePath"].asString());
         const auto fmt = request["format"].asString();
+        if (auto folder_err = prepare_output_folder(output_path)) return std::move(*folder_err);
         if (fmt == "wim" || fmt == "esd" || fmt == "iso") {
             std::vector<std::string> args{
                 "build",
@@ -2203,6 +2254,7 @@ TaskCompletion WindowsOperationService::execute(
                 }
                 return TaskCompletion::failure(map_error_code(outcome), err);
             }
+            publish_output(io_output_path, context_.log);
             Json::Value result(Json::objectValue);
             result["action"] = action;
             result["outputPath"] = output_path;
@@ -2255,6 +2307,7 @@ TaskCompletion WindowsOperationService::execute(
             unlink(build_target.c_str());
             if (conv_err.has_value()) return std::move(*conv_err);
         }
+        publish_output(io_output_path, context_.log);
         Json::Value result(Json::objectValue);
         result["action"] = action;
         result["outputPath"] = output_path;

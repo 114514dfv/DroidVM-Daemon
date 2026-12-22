@@ -133,6 +133,36 @@ int main() {
         assert(view.result["outputPath"] == (tmp / "win11.qcow2").string());
     }
 
+    // 3a. A missing output folder is created before wintool runs; one that cannot be is reported
+    for (const auto* action : {"build-disk", "uup-build"}) {
+        auto folder_ctx = ctx;
+        folder_ctx.cache_dir = (tmp / "uup-cache").string();
+        pkg::WindowsOperationService folder_service(folder_ctx);
+        const auto build =[&](const fs::path& output) {
+            Json::Value req(Json::objectValue);
+            req["action"] = action;
+            req["sourcePath"] = "/tmp/win11.iso";
+            req["index"] = 1;
+            req["architecture"] = "arm64";
+            req["language"] = "zh-CN";
+            req["edition"] = "Professional";
+            req["outputPath"] = output.string();
+            req["sizeMib"] = 32768;
+            req["format"] = "qcow2";
+            req["outputKind"] = "qcow2";
+            const auto ref = tasks.submit(admin, {"windows_operation", "windows:new-folder", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return folder_service.execute(admin, req, ctl); });
+            return wait_done(tasks, admin, ref);
+        };
+        const auto output = tmp / action / "DroidVM" / "win11.qcow2";
+        const auto ok_res = build(output);
+        (void)ok_res;
+        assert(ok_res.state == TaskState::succeeded);
+        assert(fs::is_regular_file(output));
+        const auto fail_res = build(output / "below-a-file" / "win11.qcow2");
+        (void)fail_res;
+        assert(fail_res.state == TaskState::failed);
+    }
 
     // 3b. Auto-register built disk/ISO outputs in disks.json (deduping symlink aliases, skipping WIM)
     {
@@ -338,6 +368,8 @@ int main() {
             assert(logged.find("image add-driver") != std::string::npos);
             assert(logged.find("image add-root-device") != std::string::npos);
             assert(logged.find("RealTimeIsUniversal") != std::string::npos);
+            // This pack has no network driver, so Modern Standby is left alone.
+            assert(logged.find("PlatformAoAcOverride") == std::string::npos);
             assert(logged.find("bcd set") != std::string::npos);
             assert(logged.find("testsigning on") != std::string::npos);
 
@@ -348,6 +380,27 @@ int main() {
             const auto inst2_view = wait_done(reg_tasks, admin, inst2_ref);
             assert(inst2_view.state == TaskState::succeeded);
             assert(inst2_view.result["payload"]["rootDevicesRegistered"].asUInt() == 0);
+
+            // With NetKVM in the pack, S0 low power idle is turned off so the adapter stays up
+            fs::create_directories(drv_root / "drivers/NetKVM");
+            {
+                std::ofstream f(drv_root / "manifest.json");
+                f << R"({
+                    "arch": "arm64",
+                    "cert": "DroidVM_Test.cer",
+                    "driversDir": "drivers",
+                    "drivers": [
+                        {"id": "NetKVM", "path": "drivers/NetKVM", "inf": "netkvm.inf", "name": "VirtIO Net"}
+                    ]
+                })";
+            }
+            const auto inst3_ref = reg_tasks.submit(admin, {"windows_operation", "windows:install-builtin-3", 64u << 10, true, true},
+                [&](TaskControl& ctl) { return bsvc.execute(admin, inst_norm, ctl); });
+            const auto inst3_view = wait_done(reg_tasks, admin, inst3_ref);
+            assert(inst3_view.state == TaskState::succeeded);
+            std::ifstream net_log(log_path);
+            const std::string net_logged((std::istreambuf_iterator<char>(net_log)), std::istreambuf_iterator<char>());
+            assert(net_logged.find("Control\\Power PlatformAoAcOverride REG_DWORD 0") != std::string::npos);
         }
 
         close(dir_fd);
